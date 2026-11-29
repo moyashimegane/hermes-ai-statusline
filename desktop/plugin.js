@@ -1,0 +1,720 @@
+/**
+ * ai-statusline — Claude Code / Codex plan windows and the focused session's facts, as chips in the
+ * app's bottom status bar (left cluster, after the workspace item):
+ *
+ *   Claude 5h 83% (3h12m) · 1w 79% (5d18h) · Fable 100% (5d18h) · <account>
+ *   Codex 5h 71% (2h13m) · 1w 16% (4d22h) · <account>
+ *   Ctx 23% · ⎇ <branch> · <session id>
+ *
+ * Colors are chosen in Settings → Plugins → AI Statusline (one per item, from the theme palette or
+ * a custom color; saved with ctx.storage). Defaults: Claude orange, Codex blue, context green,
+ * branch purple, session id dim. A whole provider chip takes its color (labels, resets and account
+ * fainter); a plan percentage turns bold amber at 30% left and bold red at 10% left, the context
+ * bold amber from 70% and bold red from 90% — the warning colors are fixed.
+ *
+ * Percentages are what is LEFT (ccstatusline's invert); the tooltips spell out used %, reset clock,
+ * full account and plan. Click a provider chip to refresh the usage now; click the session chip to
+ * copy the session id. The session chip follows the focused chat (primary or tile), like the bar's
+ * own context meter. Model, effort and cwd are not repeated here: the composer's model pill and the
+ * bar's workspace item already show them.
+ *
+ * It used to be a strip in composer.underside, which is chrome-free (no background), so the
+ * transcript showed through it. The status bar has its own surface and room to spare.
+ *
+ * Source: this file is desktop/plugin.js of the ai-statusline package (a git checkout linked as
+ * ~/.hermes/plugins/ai-statusline). Hermes copies it to ~/.hermes/desktop-plugins/ai-statusline/
+ * and re-copies on every save (hot reload), so edit it here, never the copy.
+ *
+ * Plan windows, logins and the git branch come from the package's backend
+ * (dashboard/statusline_core.py, served at /api/plugins/ai-statusline);
+ * per-session figures come from the gateway's own session.info / session.usage /
+ * message.complete events and the session.context_breakdown RPC.
+ */
+
+import {
+  atom,
+  Button,
+  compactNumber,
+  host,
+  ListRow,
+  queryClient,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  STATUSBAR_AREAS,
+  Tip,
+  useQuery,
+  useValue,
+  writeClipboardText
+} from '@hermes/plugin-sdk'
+import { useEffect, useState } from 'react'
+import { jsx, jsxs } from 'react/jsx-runtime'
+
+const ID = 'ai-statusline'
+const USAGE_KEY = [ID, 'usage']
+const MAX_SESSIONS = 64
+
+// Bound in register(): ctx.rest is scoped to /api/plugins/ai-statusline; ctx.storage is this
+// plugin's own persisted store.
+let rest = null
+let storage = null
+
+// runtime session id -> the fields this plugin uses, from the gateway's events.
+const $infos = atom({})
+
+const INFO_FIELDS = ['cwd', 'branch', 'stored_session_id']
+
+function mergeInfo(sid, patch) {
+  if (!sid || !patch) {
+    return
+  }
+
+  const all = { ...$infos.get() }
+  const next = { ...(all[sid] || {}), ...patch }
+
+  delete all[sid]
+  all[sid] = next
+
+  const keys = Object.keys(all)
+
+  for (const key of keys.slice(0, Math.max(0, keys.length - MAX_SESSIONS))) {
+    delete all[key]
+  }
+
+  $infos.set(all)
+}
+
+function pickInfo(payload) {
+  if (!payload || typeof payload !== 'object') {
+    return null
+  }
+
+  const out = {}
+
+  for (const key of INFO_FIELDS) {
+    if (typeof payload[key] === 'string') {
+      out[key] = payload[key]
+    }
+  }
+
+  if (payload.usage && typeof payload.usage === 'object') {
+    out.usage = payload.usage
+  }
+
+  return out
+}
+
+function mergeUsage(sid, usage) {
+  if (!sid || !usage || typeof usage !== 'object') {
+    return
+  }
+
+  const old = $infos.get()[sid] || {}
+
+  mergeInfo(sid, { usage: { ...(old.usage || {}), ...usage } })
+}
+
+// ── colors (Settings → Plugins → AI Statusline) ───────────────────────
+
+// Theme palette entries, so light/dark stay readable. Blue uses the app's own classes: --ui-blue
+// (#0053fd) has no dark-mode override and is too dark on a dark bar.
+const PALETTE = [
+  { id: 'orange', label: 'オレンジ', tone: { style: { color: 'var(--ui-orange)' } } },
+  { id: 'yellow', label: '黄', tone: { style: { color: 'var(--ui-yellow)' } } },
+  { id: 'green', label: '緑', tone: { style: { color: 'var(--ui-green)' } } },
+  { id: 'cyan', label: '水色', tone: { style: { color: 'var(--ui-cyan)' } } },
+  { id: 'blue', label: '青', tone: { className: 'text-blue-600 dark:text-blue-400' } },
+  { id: 'purple', label: '紫', tone: { style: { color: 'var(--ui-purple)' } } },
+  { id: 'red', label: '赤', tone: { style: { color: 'var(--ui-red)' } } },
+  { id: 'accent', label: 'テーマのアクセント色', tone: { style: { color: 'var(--ui-accent)' } } },
+  { id: 'gray', label: '灰色', tone: { style: { color: 'var(--ui-text-secondary)' } } },
+  { id: 'dim', label: '薄い灰色', tone: { style: { color: 'var(--ui-text-quaternary)' } } },
+  { id: 'custom', label: '自分で指定', tone: null }
+]
+
+const ITEMS = [
+  { key: 'claude', title: 'Claude', sample: 'Claude 5h 70% (1h58m) · 1w 77% (5d15h) · Fable 100%' },
+  { key: 'codex', title: 'Codex', sample: 'Codex 5h 71% (2h13m) · 1w 16% (4d22h)' },
+  { key: 'ctx', title: 'コンテキスト（Ctx）', sample: 'Ctx 25%' },
+  { key: 'branch', title: 'ブランチ', sample: '⎇ main' },
+  { key: 'session', title: 'セッションID', sample: 'local-ffcaea7c…' }
+]
+
+const DEFAULT_COLORS = { claude: 'orange', codex: 'blue', ctx: 'green', branch: 'purple', session: 'dim' }
+
+// Starting points for "自分で指定" (Claude's is Claude Code's own orange).
+const DEFAULT_CUSTOM = { claude: '#d97757', codex: '#3b82f6', ctx: '#55a583', branch: '#9e94d5', session: '#8a8a8a' }
+
+const HEX = /^#[0-9a-f]{6}$/i
+
+const $prefs = atom({ colors: { ...DEFAULT_COLORS }, custom: { ...DEFAULT_CUSTOM } })
+
+function loadPrefs() {
+  const colors = { ...DEFAULT_COLORS }
+  const custom = { ...DEFAULT_CUSTOM }
+  const savedColors = storage?.get('colors', {}) || {}
+  const savedCustom = storage?.get('customColors', {}) || {}
+
+  for (const { key } of ITEMS) {
+    if (PALETTE.some(option => option.id === savedColors[key])) {
+      colors[key] = savedColors[key]
+    }
+
+    if (typeof savedCustom[key] === 'string' && HEX.test(savedCustom[key])) {
+      custom[key] = savedCustom[key]
+    }
+  }
+
+  $prefs.set({ colors, custom })
+}
+
+function savePrefs(next) {
+  $prefs.set(next)
+  storage?.set('colors', next.colors)
+  storage?.set('customColors', next.custom)
+}
+
+function setColor(key, id) {
+  const prefs = $prefs.get()
+
+  savePrefs({ ...prefs, colors: { ...prefs.colors, [key]: id } })
+}
+
+function setCustom(key, hex) {
+  if (!HEX.test(hex)) {
+    return
+  }
+
+  const prefs = $prefs.get()
+
+  savePrefs({ colors: { ...prefs.colors, [key]: 'custom' }, custom: { ...prefs.custom, [key]: hex } })
+}
+
+function resetPrefs() {
+  savePrefs({ colors: { ...DEFAULT_COLORS }, custom: { ...DEFAULT_CUSTOM } })
+}
+
+function optionTone(id, hex) {
+  if (id === 'custom') {
+    return { style: { color: hex } }
+  }
+
+  return PALETTE.find(option => option.id === id)?.tone || { style: { color: 'var(--ui-text-secondary)' } }
+}
+
+function toneOf(prefs, key) {
+  return optionTone(prefs.colors[key], prefs.custom[key])
+}
+
+// {className, style} for an element that wears `tone`, with `style` layered on top.
+function paint(tone, style) {
+  const merged = tone.style || style ? { ...(tone.style || {}), ...(style || {}) } : undefined
+
+  return { className: tone.className, style: merged }
+}
+
+// ── formatting ────────────────────────────────────────────────────────
+
+// The bar's own chip classes (statusbar-controls.tsx STATUSBAR_ACTION_CLASS), plus min-w-0 so a
+// chip ellipsizes instead of pushing the rest of the bar out when the window is narrow.
+const CHIP =
+  'inline-flex h-full min-w-0 items-center gap-1 rounded-none px-1.5 text-[0.6875rem] tabular-nums text-(--ui-text-tertiary) transition-colors hover:bg-(--chrome-action-hover) hover:text-foreground'
+
+// The same warning colors the bar's own plan-usage item uses.
+const WARN = 'text-amber-600 dark:text-amber-400'
+const DANGER = 'text-red-600 dark:text-red-400'
+const DIM = { color: 'var(--ui-text-quaternary)' }
+
+// Inside a colored segment the secondary parts are only fainter, and a warning value is bold so
+// amber/red still stands out on an orange or yellow chip.
+const SOFT = { opacity: 0.7 }
+const FAINT = { opacity: 0.45 }
+const STRONG = { fontWeight: 600 }
+const PROVIDER_DOT = jsx('span', { style: FAINT, children: ' · ' })
+const DOT = jsx('span', { style: DIM, children: ' · ' })
+
+function untilLabel(iso, now) {
+  const ms = Date.parse(iso) - now
+
+  if (!Number.isFinite(ms)) {
+    return ''
+  }
+
+  if (ms <= 0) {
+    return 'now'
+  }
+
+  const minutes = Math.floor(ms / 60_000)
+  const days = Math.floor(minutes / 1440)
+  const hours = Math.floor((minutes % 1440) / 60)
+  const mins = minutes % 60
+
+  if (days > 0) {
+    return `${days}d${hours}h`
+  }
+
+  return hours > 0 ? `${hours}h${String(mins).padStart(2, '0')}m` : `${mins}m`
+}
+
+function clockLabel(iso) {
+  const date = new Date(iso)
+
+  return Number.isNaN(date.getTime())
+    ? '?'
+    : date.toLocaleString('ja-JP', {
+        month: 'numeric',
+        day: 'numeric',
+        weekday: 'short',
+        hour: '2-digit',
+        minute: '2-digit'
+      })
+}
+
+function homeRelative(path) {
+  return path.replace(/^\/Users\/[^/]+(?=\/|$)/, '~')
+}
+
+function windowOrder(key) {
+  return key === '5h' ? 0 : key === '1w' ? 1 : 2
+}
+
+// '1w Fable' -> 'Fable': the bar is short on width and every per-model window is weekly.
+function shortKey(key) {
+  return key.startsWith('1w ') ? key.slice(3) : key
+}
+
+function accountShort(email) {
+  return email ? email.split('@')[0] : ''
+}
+
+function leftPercent(win) {
+  return Math.round(100 - Math.min(100, Math.max(0, Number(win.used_percent) || 0)))
+}
+
+function useNow(ms) {
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), ms)
+
+    return () => clearInterval(timer)
+  }, [ms])
+
+  return now
+}
+
+function lines(rows) {
+  return jsx('div', {
+    style: { display: 'flex', flexDirection: 'column', gap: '2px', whiteSpace: 'nowrap' },
+    children: rows.filter(Boolean).map((row, index) => jsx('div', { children: row }, index))
+  })
+}
+
+// ── usage ─────────────────────────────────────────────────────────────
+
+function refreshUsage() {
+  if (!rest) {
+    return
+  }
+
+  void rest('/usage?refresh=1')
+    .then(data => queryClient.setQueryData(USAGE_KEY, data))
+    .catch(error => host.notifyError(error, '使用量を更新できませんでした'))
+}
+
+function useUsage() {
+  return useQuery({
+    enabled: Boolean(rest),
+    queryFn: () => rest('/usage'),
+    queryKey: USAGE_KEY,
+    refetchInterval: 60_000,
+    retry: 1,
+    staleTime: 30_000
+  })
+}
+
+function ProviderChip({ provider, name }) {
+  const now = useNow(30_000)
+  const usage = useUsage()
+  const prefs = useValue($prefs)
+
+  if (usage.isError && !usage.data) {
+    // One chip says the backend is unreachable; the other provider's chip stays out of the way.
+    return provider === 'claude'
+      ? jsx(Tip, {
+          label: lines([
+            'ai-statusline: バックエンドに届きません',
+            'config.yaml の plugins.enabled と Gateway を確認',
+            String(usage.error?.message || usage.error || '')
+          ]),
+          children: jsx('button', { className: CHIP, onClick: refreshUsage, type: 'button', children: 'ai-statusline ?' })
+        })
+      : null
+  }
+
+  const data = usage.data?.[provider]
+  const windows = [...(data?.windows || [])].sort((a, b) => windowOrder(a.key) - windowOrder(b.key))
+  const tone = paint(toneOf(prefs, provider))
+  const parts = [jsx('span', { children: `${name} ` }, 'name')]
+
+  if (!windows.length) {
+    parts.push(jsx('span', { style: SOFT, children: usage.isLoading ? '…' : '—' }, 'none'))
+  }
+
+  windows.forEach((win, index) => {
+    const left = leftPercent(win)
+    const reset = win.resets_at ? untilLabel(win.resets_at, now) : ''
+    const alert = left <= 10 ? DANGER : left <= 30 ? WARN : undefined
+
+    if (index) {
+      parts.push(jsx('span', { children: PROVIDER_DOT }, `dot-${index}`))
+    }
+
+    parts.push(
+      jsxs(
+        'span',
+        {
+          children: [
+            jsx('span', { style: SOFT, children: `${shortKey(win.key)} ` }),
+            jsx('span', { className: alert, style: alert ? STRONG : undefined, children: `${left}%` }),
+            reset ? jsx('span', { style: SOFT, children: ` (${reset})` }) : null
+          ]
+        },
+        win.key
+      )
+    )
+  })
+
+  if (data?.email) {
+    parts.push(jsx('span', { children: PROVIDER_DOT }, 'dot-account'))
+    parts.push(jsx('span', { style: SOFT, children: accountShort(data.email) }, 'account'))
+  }
+
+  const tip = lines([
+    ...windows.map(win => {
+      const left = leftPercent(win)
+      const reset = win.resets_at ? `・リセット ${clockLabel(win.resets_at)}（あと${untilLabel(win.resets_at, now)}）` : ''
+
+      return `${win.label}: 残り${left}%（使用${100 - left}%）${reset}`
+    }),
+    data?.email ? `アカウント: ${data.email}${data.plan ? `（${data.plan}）` : ''}` : null,
+    data?.account_error ? `アカウント: ${data.account_error}` : null,
+    data?.error ? `取得できない理由: ${data.error}` : null,
+    data?.fetched_at ? `取得: ${clockLabel(data.fetched_at)}` : null,
+    'クリックで今すぐ更新'
+  ])
+
+  return jsx(Tip, {
+    label: tip,
+    children: jsx('button', {
+      className: CHIP,
+      onClick: refreshUsage,
+      type: 'button',
+      // The color sits on this inner span: the chip's own class sets the bar's gray, and two
+      // Tailwind text colors on one element would race on stylesheet order.
+      children: jsx('span', {
+        className: ['truncate', tone.className].filter(Boolean).join(' '),
+        style: tone.style,
+        children: parts
+      })
+    })
+  })
+}
+
+// ── focused session ───────────────────────────────────────────────────
+
+function contextReading(usage) {
+  const max = Number(usage?.context_max) || 0
+  const used = Number(usage?.context_used) || 0
+
+  if (!max) {
+    // Only the stored row's last prompt size is known: tokens, no percentage.
+    return used > 0 ? { percent: null, used, max: 0 } : null
+  }
+
+  const percent =
+    usage?.context_percent !== undefined && Number.isFinite(Number(usage.context_percent))
+      ? Number(usage.context_percent)
+      : (used / max) * 100
+
+  return { percent: Math.round(percent), used, max }
+}
+
+function SessionChip() {
+  const infos = useValue($infos)
+  const prefs = useValue($prefs)
+  const primaryRuntimeId = useValue(host.state.activeSessionId)
+  const focusedRuntimeId = useValue(host.state.focusedSessionId)
+  const focusedStoredId = useValue(host.state.focusedStoredSessionId)
+  const focusedUsage = useValue(host.state.focusedUsage)
+  const primaryCwd = useValue(host.state.cwd)
+
+  // The chat the user is in (a tile when one has focus, else the primary chat). On the desktop
+  // Gateway the runtime id is the same string as the stored id.
+  const sessionKey = focusedRuntimeId || focusedStoredId || primaryRuntimeId || null
+  const isPrimary = !focusedRuntimeId || focusedRuntimeId === primaryRuntimeId
+
+  const eventInfo = sessionKey
+    ? infos[sessionKey] ||
+      (focusedStoredId && infos[focusedStoredId]) ||
+      Object.values(infos).find(entry => entry?.stored_session_id === (focusedStoredId || sessionKey)) ||
+      null
+    : null
+
+  // Until the Gateway's next session.info event for this session (the plugin loaded mid-session,
+  // or the session has not run a turn since): its stored row.
+  const lookupId = focusedStoredId || sessionKey
+
+  const stored = useQuery({
+    enabled: Boolean(rest) && Boolean(lookupId) && !eventInfo?.cwd,
+    queryFn: () => rest(`/session?id=${encodeURIComponent(lookupId)}`),
+    queryKey: [ID, 'session', lookupId],
+    retry: false,
+    staleTime: 30_000
+  })
+
+  const row = stored.data?.found ? stored.data : {}
+  const liveUsage = Number(focusedUsage?.context_max) > 0 ? focusedUsage : null
+  const eventUsage = Number(eventInfo?.usage?.context_max) > 0 ? eventInfo.usage : null
+
+  // The source Hermes's own context meter reads for a session that has not reported usage yet
+  // (read-only estimate: no provider call).
+  const breakdown = useQuery({
+    enabled: Boolean(sessionKey) && !liveUsage && !eventUsage,
+    queryFn: () => host.request('session.context_breakdown', { session_id: sessionKey }),
+    queryKey: [ID, 'context', sessionKey],
+    retry: false,
+    staleTime: 60_000
+  })
+
+  const breakdownUsage = Number(breakdown.data?.context_max) > 0 ? breakdown.data : null
+
+  const ctx = contextReading(
+    liveUsage ||
+      eventUsage ||
+      breakdownUsage ||
+      (Number(row.last_prompt_tokens) > 0 ? { context_used: Number(row.last_prompt_tokens) } : null)
+  )
+
+  const cwd = eventInfo?.cwd || row.cwd || (isPrimary ? primaryCwd || '' : '')
+
+  const git = useQuery({
+    enabled: Boolean(cwd) && Boolean(rest),
+    queryFn: () => rest(`/git?cwd=${encodeURIComponent(cwd)}`),
+    queryKey: [ID, 'git', cwd],
+    refetchInterval: 15_000,
+    retry: false,
+    staleTime: 5_000
+  })
+
+  const branch = git.data?.branch || eventInfo?.branch || ''
+  const sessionId = eventInfo?.stored_session_id || focusedStoredId || row.stored_session_id || sessionKey || ''
+
+  if (!sessionId) {
+    return null
+  }
+
+  // The whole context segment ("Ctx" and its value) takes one color: the chosen one, amber from
+  // 70%, red from 90%. Like the provider chips, the label is fainter and a warning value is bold.
+  const percent = ctx && ctx.percent !== null ? ctx.percent : null
+  const warning = percent !== null && percent >= 90 ? DANGER : percent !== null && percent >= 70 ? WARN : null
+  const ctxTone = warning ? { className: warning } : paint(toneOf(prefs, 'ctx'))
+  const ctxValue = ctx ? (percent !== null ? `${percent}%` : `${compactNumber(ctx.used)} tok`) : '—'
+
+  const parts = [
+    jsxs(
+      'span',
+      {
+        ...ctxTone,
+        children: [
+          jsx('span', { style: SOFT, children: 'Ctx ' }),
+          jsx('span', { style: warning ? STRONG : undefined, children: ctxValue })
+        ]
+      },
+      'ctx'
+    )
+  ]
+
+  if (branch) {
+    parts.push(jsx('span', { children: DOT }, 'dot-branch'))
+    parts.push(jsx('span', { ...paint(toneOf(prefs, 'branch')), children: `⎇ ${branch}` }, 'branch'))
+  }
+
+  parts.push(jsx('span', { children: DOT }, 'dot-sid'))
+  parts.push(
+    jsx(
+      'span',
+      {
+        ...paint(toneOf(prefs, 'session')),
+        children: sessionId.length > 20 ? `${sessionId.slice(0, 14)}…` : sessionId
+      },
+      'sid'
+    )
+  )
+
+  const tip = lines([
+    ctx
+      ? ctx.percent !== null
+        ? `コンテキスト: ${ctx.percent}%（${compactNumber(ctx.used)}/${compactNumber(ctx.max)}）`
+        : `コンテキスト: 直近の呼び出しのプロンプト ${compactNumber(ctx.used)} tokens（上限は次のターンで出ます）`
+      : 'コンテキスト: まだ数字がありません',
+    branch ? `ブランチ: ${branch}` : null,
+    cwd ? `場所: ${homeRelative(cwd)}` : null,
+    `セッションID: ${sessionId}`,
+    'クリックでセッションIDをコピー'
+  ])
+
+  return jsx(Tip, {
+    label: tip,
+    children: jsx('button', {
+      className: CHIP,
+      onClick: () => {
+        void writeClipboardText(sessionId).then(() =>
+          host.notify({ kind: 'success', message: `コピーしました: ${sessionId}` })
+        )
+      },
+      type: 'button',
+      children: jsx('span', { className: 'truncate', children: parts })
+    })
+  })
+}
+
+// ── settings page ─────────────────────────────────────────────────────
+
+function Swatch({ tone }) {
+  return jsx('span', {
+    ...paint(tone, { alignItems: 'center', display: 'inline-flex' }),
+    children: jsx('span', {
+      style: { background: 'currentColor', borderRadius: '999px', display: 'inline-block', height: '10px', width: '10px' }
+    })
+  })
+}
+
+function ColorRow({ item }) {
+  const prefs = useValue($prefs)
+  const value = prefs.colors[item.key]
+  const hex = prefs.custom[item.key]
+
+  const select = jsxs(Select, {
+    onValueChange: next => setColor(item.key, next),
+    value,
+    children: [
+      jsx(SelectTrigger, { className: 'text-xs', style: { width: '190px' }, children: jsx(SelectValue, {}) }),
+      jsx(SelectContent, {
+        children: PALETTE.map(option =>
+          jsx(
+            SelectItem,
+            {
+              value: option.id,
+              children: jsxs('span', {
+                style: { alignItems: 'center', display: 'inline-flex', gap: '8px' },
+                children: [jsx(Swatch, { tone: optionTone(option.id, hex) }), option.label]
+              })
+            },
+            option.id
+          )
+        )
+      })
+    ]
+  })
+
+  const picker =
+    value === 'custom'
+      ? jsx('input', {
+          'aria-label': `${item.title}の色`,
+          onChange: event => setCustom(item.key, event.target.value),
+          style: {
+            background: 'transparent',
+            border: '1px solid var(--ui-stroke-secondary)',
+            borderRadius: '4px',
+            cursor: 'pointer',
+            height: '28px',
+            padding: '2px',
+            width: '40px'
+          },
+          title: `${hex}（クリックで色を選ぶ）`,
+          type: 'color',
+          value: hex
+        })
+      : null
+
+  return jsx(ListRow, {
+    action: jsxs('div', { style: { alignItems: 'center', display: 'flex', gap: '8px' }, children: [picker, select] }),
+    description: jsx('span', {
+      ...paint(toneOf(prefs, item.key), { fontFamily: 'var(--font-mono, ui-monospace, monospace)' }),
+      children: item.sample
+    }),
+    title: item.title
+  })
+}
+
+function SettingsPage() {
+  return jsxs('div', {
+    children: [
+      jsx(ListRow, {
+        description:
+          '一番下のバーに出すClaude・Codex・コンテキスト・ブランチ・セッションIDの色です。選ぶとすぐバーに反映され、再起動しても残ります。警告の色（残り30%以下・Ctx 70%以上は黄、残り10%以下・Ctx 90%以上は赤）は変わりません。',
+        title: '文字の色',
+        wide: true
+      }),
+      ...ITEMS.map(item => jsx(ColorRow, { item }, item.key)),
+      jsx(ListRow, {
+        action: jsx(Button, { onClick: resetPrefs, size: 'sm', variant: 'outline', children: '初期の色に戻す' }),
+        description: 'Claudeはオレンジ、Codexは青、コンテキストは緑、ブランチは紫、セッションIDは薄い灰色に戻します。',
+        title: '初期の色'
+      })
+    ]
+  })
+}
+
+export default {
+  id: ID,
+  name: 'AI Statusline',
+  register(ctx) {
+    rest = (path, opts) => ctx.rest(path, opts)
+    storage = ctx.storage
+    loadPrefs()
+    ctx.onDispose(() => {
+      rest = null
+      storage = null
+    })
+
+    ctx.onEvent('session.info', event => mergeInfo(event?.session_id, pickInfo(event?.payload)))
+    ctx.onEvent('session.usage', event => mergeUsage(event?.session_id, event?.payload?.usage))
+    ctx.onEvent('message.complete', event => {
+      mergeUsage(event?.session_id, event?.payload?.usage)
+      // A turn just spent quota: ask again (the backend still reuses an answer younger than 60 s).
+      void queryClient.invalidateQueries({ queryKey: USAGE_KEY })
+    })
+
+    ctx.register({
+      id: 'claude-usage',
+      area: STATUSBAR_AREAS.left,
+      order: 300,
+      render: () => jsx(ProviderChip, { name: 'Claude', provider: 'claude' })
+    })
+    ctx.register({
+      id: 'codex-usage',
+      area: STATUSBAR_AREAS.left,
+      order: 310,
+      render: () => jsx(ProviderChip, { name: 'Codex', provider: 'codex' })
+    })
+    ctx.register({
+      id: 'session',
+      area: STATUSBAR_AREAS.left,
+      order: 320,
+      render: () => jsx(SessionChip, {})
+    })
+
+    // Settings → Plugins → AI Statusline. Feature-detected so the plugin still loads on hosts
+    // that predate the helper.
+    ctx.registerSettingsPage?.({
+      id: 'settings',
+      title: 'AI Statusline',
+      icon: 'symbol-color',
+      render: () => jsx(SettingsPage, {})
+    })
+  }
+}

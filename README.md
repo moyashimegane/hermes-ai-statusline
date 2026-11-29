@@ -1,0 +1,42 @@
+# hermes-ai-statusline
+
+Hermes Agent（Nous Research）のデスクトップアプリの一番下のバーに、Claude CodeとCodexの使用量の残りと、いま操作している会話の情報を出すプラグイン。
+
+```
+Claude 5h 70% (1h58m) · 1w 77% (5d15h) · Fable 100% (5d15h) · <アカウント名>
+Codex 5h 71% (2h13m) · 1w 16% (4d22h) · <アカウント名>
+Ctx 25% · ⎇ main · local-ffcaea7c…
+```
+
+- %は残りの量。マウスを乗せると、使用した%・リセットの日時・メールとプラン・取得した時刻が出る。
+- Claude・Codexをクリックすると使用量をすぐ取り直す。3つ目をクリックするとセッションIDをコピーする。
+- 3つ目は、いま操作している会話（タイルを含む）に合わせて変わる。
+- 色は、設定 → プラグイン →「AI Statusline」で項目ごとに選べる。警告の色（残り30%以下・Ctx 70%以上は黄、残り10%以下・Ctx 90%以上は赤）は固定。
+
+## 構成
+
+Hermesの「agentとdesktopの両方を持つプラグイン（unified package）」の形。
+
+| パス | 役割 |
+|---|---|
+| `plugin.yaml`・`__init__.py` | agent。フック・ツールは無く、バックエンドを載せるためだけにある |
+| `dashboard/plugin_api.py` | Gatewayに載るバックエンドの入口。`/api/plugins/ai-statusline/<name>`を`statusline_core.py`に振り分けるだけ |
+| `dashboard/statusline_core.py` | 値の取り方。Claudeの枠はHermes本体の`fetch_account_usage`（Claude Codeの`get_usage`）、Codexの枠とログインは`codex app-server`の`account/rateLimits/read`・`account/read`、Claudeのログインは`claude auth status`、ブランチは`git branch --show-current` |
+| `desktop/plugin.js` | デスクトップアプリの表示と設定ページ |
+
+## 入れ方
+
+```bash
+git clone git@github.com:moyashimegane/hermes-ai-statusline.git ~/projects/hermes-ai-statusline
+ln -s ~/projects/hermes-ai-statusline ~/.hermes/plugins/ai-statusline
+hermes plugins enable ai-statusline   # config.yamlのplugins.enabledに入る。Gatewayの再起動が要る
+```
+
+デスクトップアプリが`desktop/`を`~/.hermes/desktop-plugins/ai-statusline/`へ写す。この形のプラグインは初めは止まっているので、設定 → プラグインで「AI Statusline」をオンにする。
+
+## 直すとき
+
+- `desktop/plugin.js`はこのリポジトリの方を直す。保存すると、アプリが写しを作り直して読み込み直す。`~/.hermes/desktop-plugins/`の写しは直さない（次に写すとき上書きされる）。
+- 1回の保存で、動くファイルにする。途中の状態で保存すると、その間に読み込まれてエラーになり、エラーの印がバーに残る。
+- `dashboard/statusline_core.py`は、保存すれば次の問い合わせから使われる。
+- `dashboard/plugin_api.py`を直したときは、Gatewayの再起動が要る。

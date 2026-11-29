@@ -1,0 +1,5 @@
+name: ai-statusline
+version: 1.0.0
+description: "Backend (dashboard/plugin_api.py) for the ai-statusline desktop status-bar chips (desktop/plugin.js): Claude Code / Codex plan windows, logins, git branch. No agent hooks or tools."
+author: "SO"
+kind: standalone

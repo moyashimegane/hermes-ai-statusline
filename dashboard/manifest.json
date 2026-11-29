@@ -1,0 +1,9 @@
+{
+  "name": "ai-statusline",
+  "label": "AI Statusline",
+  "description": "Backend for the ai-statusline desktop plugin: Claude Code / Codex plan windows, logins and git branch.",
+  "version": "1.0.0",
+  "tab": { "hidden": true },
+  "entry": "dist/index.js",
+  "api": "plugin_api.py"
+}
