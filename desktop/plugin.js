@@ -6,17 +6,20 @@
  *   Codex 5h 71% (2h13m) · 1w 16% (4d22h) · <account>
  *   Ctx 23% · ⎇ <branch> · <session id>
  *
- * Colors are chosen in Settings → Plugins → AI Statusline (one per item, from the theme palette or
- * a custom color; saved with ctx.storage). Defaults: Claude orange, Codex blue, context green,
- * branch purple, session id dim. A whole provider chip takes its color (labels, resets and account
- * fainter); a plan percentage turns bold amber at 30% left and bold red at 10% left, the context
- * bold amber from 70% and bold red from 90% — the warning colors are fixed.
+ * Settings → Plugins → AI Statusline (saved with ctx.storage):
+ * - Colors, one per item, from the theme palette or a custom color. Defaults: Claude orange, Codex
+ *   blue, context green, branch purple, session id dim. A whole provider chip takes its color
+ *   (labels, resets and account fainter); a plan percentage turns bold amber at 30% left and bold
+ *   red at 10% left, the context bold amber from 70% and bold red from 90% — the warning colors
+ *   are fixed.
+ * - How the session id shows: all of it, the middle elided, the head only, or not at all, and how
+ *   many characters the elided forms keep. Default: the first 14 characters.
  *
  * Percentages are what is LEFT (ccstatusline's invert); the tooltips spell out used %, reset clock,
- * full account and plan. Click a provider chip to refresh the usage now; click the session chip to
- * copy the session id. The session chip follows the focused chat (primary or tile), like the bar's
- * own context meter. Model, effort and cwd are not repeated here: the composer's model pill and the
- * bar's workspace item already show them.
+ * full account and plan, and the whole session id. Click a provider chip to refresh the usage now;
+ * click the session chip to copy the session id. The session chip follows the focused chat (primary
+ * or tile), like the bar's own context meter. Model, effort and cwd are not repeated here: the
+ * composer's model pill and the bar's workspace item already show them.
  *
  * It used to be a strip in composer.underside, which is chrome-free (no background), so the
  * transcript showed through it. The status bar has its own surface and room to spare.
@@ -38,6 +41,7 @@ import {
   host,
   ListRow,
   queryClient,
+  SegmentedControl,
   Select,
   SelectContent,
   SelectItem,
@@ -116,7 +120,7 @@ function mergeUsage(sid, usage) {
   mergeInfo(sid, { usage: { ...(old.usage || {}), ...usage } })
 }
 
-// ── colors (Settings → Plugins → AI Statusline) ───────────────────────
+// ── preferences (Settings → Plugins → AI Statusline) ──────────────────
 
 // Theme palette entries, so light/dark stay readable. Blue uses the app's own classes: --ui-blue
 // (#0053fd) has no dark-mode override and is too dark on a dark bar.
@@ -149,13 +153,33 @@ const DEFAULT_CUSTOM = { claude: '#d97757', codex: '#3b82f6', ctx: '#55a583', br
 
 const HEX = /^#[0-9a-f]{6}$/i
 
-const $prefs = atom({ colors: { ...DEFAULT_COLORS }, custom: { ...DEFAULT_CUSTOM } })
+const SESSION_ID_MODES = [
+  { id: 'full', label: '全部' },
+  { id: 'middle', label: '途中を…にする' },
+  { id: 'head', label: '先頭だけ' },
+  { id: 'hidden', label: '出さない' }
+]
+
+const SESSION_ID_LENGTHS = [10, 14, 20, 30]
+
+const DEFAULT_SESSION_ID = { mode: 'head', length: 14 }
+
+// What the session id preview shows when no chat is focused.
+const SAMPLE_SESSION_ID = 'local-ffcaea7cdfe066da45e8c5edd570f576d9e53b55064339575b3d915325a07dea'
+
+const $prefs = atom({
+  colors: { ...DEFAULT_COLORS },
+  custom: { ...DEFAULT_CUSTOM },
+  sessionId: { ...DEFAULT_SESSION_ID }
+})
 
 function loadPrefs() {
   const colors = { ...DEFAULT_COLORS }
   const custom = { ...DEFAULT_CUSTOM }
+  const sessionId = { ...DEFAULT_SESSION_ID }
   const savedColors = storage?.get('colors', {}) || {}
   const savedCustom = storage?.get('customColors', {}) || {}
+  const savedSessionId = storage?.get('sessionId', {}) || {}
 
   for (const { key } of ITEMS) {
     if (PALETTE.some(option => option.id === savedColors[key])) {
@@ -167,13 +191,22 @@ function loadPrefs() {
     }
   }
 
-  $prefs.set({ colors, custom })
+  if (SESSION_ID_MODES.some(option => option.id === savedSessionId.mode)) {
+    sessionId.mode = savedSessionId.mode
+  }
+
+  if (SESSION_ID_LENGTHS.includes(savedSessionId.length)) {
+    sessionId.length = savedSessionId.length
+  }
+
+  $prefs.set({ colors, custom, sessionId })
 }
 
 function savePrefs(next) {
   $prefs.set(next)
   storage?.set('colors', next.colors)
   storage?.set('customColors', next.custom)
+  storage?.set('sessionId', next.sessionId)
 }
 
 function setColor(key, id) {
@@ -189,11 +222,17 @@ function setCustom(key, hex) {
 
   const prefs = $prefs.get()
 
-  savePrefs({ colors: { ...prefs.colors, [key]: 'custom' }, custom: { ...prefs.custom, [key]: hex } })
+  savePrefs({ ...prefs, colors: { ...prefs.colors, [key]: 'custom' }, custom: { ...prefs.custom, [key]: hex } })
 }
 
-function resetPrefs() {
-  savePrefs({ colors: { ...DEFAULT_COLORS }, custom: { ...DEFAULT_CUSTOM } })
+function setSessionId(patch) {
+  const prefs = $prefs.get()
+
+  savePrefs({ ...prefs, sessionId: { ...prefs.sessionId, ...patch } })
+}
+
+function resetColors() {
+  savePrefs({ ...$prefs.get(), colors: { ...DEFAULT_COLORS }, custom: { ...DEFAULT_CUSTOM } })
 }
 
 function optionTone(id, hex) {
@@ -215,6 +254,26 @@ function paint(tone, style) {
   return { className: tone.className, style: merged }
 }
 
+// The session id as the bar shows it; null when it is turned off. `length` counts the characters
+// kept, the "…" aside.
+function formatSessionId(id, { mode, length }) {
+  if (mode === 'hidden') {
+    return null
+  }
+
+  if (mode === 'full' || id.length <= length + 1) {
+    return id
+  }
+
+  if (mode === 'middle') {
+    const head = Math.ceil(length / 2)
+
+    return `${id.slice(0, head)}…${id.slice(id.length - (length - head))}`
+  }
+
+  return `${id.slice(0, length)}…`
+}
+
 // ── formatting ────────────────────────────────────────────────────────
 
 // The bar's own chip classes (statusbar-controls.tsx STATUSBAR_ACTION_CLASS), plus min-w-0 so a
@@ -226,6 +285,7 @@ const CHIP =
 const WARN = 'text-amber-600 dark:text-amber-400'
 const DANGER = 'text-red-600 dark:text-red-400'
 const DIM = { color: 'var(--ui-text-quaternary)' }
+const MONO = { fontFamily: 'var(--font-mono, ui-monospace, monospace)' }
 
 // Inside a colored segment the secondary parts are only fainter, and a warning value is bold so
 // amber/red still stands out on an orange or yellow chip.
@@ -305,11 +365,17 @@ function useNow(ms) {
   return now
 }
 
+// Tooltip body: one row per entry, unwrapped. The bubble caps its width (24rem), so a row that can
+// outgrow it (the 70-character session id) is passed as a node that wraps itself.
 function lines(rows) {
   return jsx('div', {
     style: { display: 'flex', flexDirection: 'column', gap: '2px', whiteSpace: 'nowrap' },
     children: rows.filter(Boolean).map((row, index) => jsx('div', { children: row }, index))
   })
+}
+
+function wrapping(text) {
+  return jsx('div', { style: { ...MONO, overflowWrap: 'anywhere', whiteSpace: 'normal' }, children: text })
 }
 
 // ── usage ─────────────────────────────────────────────────────────────
@@ -542,17 +608,12 @@ function SessionChip() {
     parts.push(jsx('span', { ...paint(toneOf(prefs, 'branch')), children: `⎇ ${branch}` }, 'branch'))
   }
 
-  parts.push(jsx('span', { children: DOT }, 'dot-sid'))
-  parts.push(
-    jsx(
-      'span',
-      {
-        ...paint(toneOf(prefs, 'session')),
-        children: sessionId.length > 20 ? `${sessionId.slice(0, 14)}…` : sessionId
-      },
-      'sid'
-    )
-  )
+  const shownId = formatSessionId(sessionId, prefs.sessionId)
+
+  if (shownId) {
+    parts.push(jsx('span', { children: DOT }, 'dot-sid'))
+    parts.push(jsx('span', { ...paint(toneOf(prefs, 'session')), children: shownId }, 'sid'))
+  }
 
   const tip = lines([
     ctx
@@ -562,7 +623,8 @@ function SessionChip() {
       : 'コンテキスト: まだ数字がありません',
     branch ? `ブランチ: ${branch}` : null,
     cwd ? `場所: ${homeRelative(cwd)}` : null,
-    `セッションID: ${sessionId}`,
+    'セッションID:',
+    wrapping(sessionId),
     'クリックでセッションIDをコピー'
   ])
 
@@ -642,11 +704,48 @@ function ColorRow({ item }) {
 
   return jsx(ListRow, {
     action: jsxs('div', { style: { alignItems: 'center', display: 'flex', gap: '8px' }, children: [picker, select] }),
-    description: jsx('span', {
-      ...paint(toneOf(prefs, item.key), { fontFamily: 'var(--font-mono, ui-monospace, monospace)' }),
-      children: item.sample
-    }),
+    description: jsx('span', { ...paint(toneOf(prefs, item.key), MONO), children: item.sample }),
     title: item.title
+  })
+}
+
+function SessionIdRows() {
+  const prefs = useValue($prefs)
+  const focusedStoredId = useValue(host.state.focusedStoredSessionId)
+  const { mode, length } = prefs.sessionId
+  const example = focusedStoredId || SAMPLE_SESSION_ID
+  const shown = formatSessionId(example, prefs.sessionId)
+
+  return jsxs('div', {
+    children: [
+      jsx(ListRow, {
+        action: jsx(SegmentedControl, {
+          onChange: next => setSessionId({ mode: next }),
+          options: SESSION_ID_MODES,
+          sizing: 'content',
+          value: mode
+        }),
+        description: shown
+          ? jsx('span', { ...paint(toneOf(prefs, 'session'), { ...MONO, overflowWrap: 'anywhere' }), children: shown })
+          : '一番下のバーにセッションIDを出しません。マウスを乗せたときの説明とクリックでのコピーは今までどおりです。',
+        title: 'セッションIDの出し方'
+      }),
+      mode === 'middle' || mode === 'head'
+        ? jsx(ListRow, {
+            action: jsx(SegmentedControl, {
+              onChange: next => setSessionId({ length: Number(next) }),
+              options: SESSION_ID_LENGTHS.map(count => ({ id: String(count), label: `${count}文字` })),
+              sizing: 'content',
+              value: String(length)
+            }),
+            description:
+              mode === 'middle'
+                ? '先頭と末尾を合わせて残す文字数です（「…」は数えません）。'
+                : '先頭から残す文字数です（「…」は数えません）。',
+            title: '残す文字数'
+          })
+        : null
+    ]
   })
 }
 
@@ -661,10 +760,11 @@ function SettingsPage() {
       }),
       ...ITEMS.map(item => jsx(ColorRow, { item }, item.key)),
       jsx(ListRow, {
-        action: jsx(Button, { onClick: resetPrefs, size: 'sm', variant: 'outline', children: '初期の色に戻す' }),
+        action: jsx(Button, { onClick: resetColors, size: 'sm', variant: 'outline', children: '初期の色に戻す' }),
         description: 'Claudeはオレンジ、Codexは青、コンテキストは緑、ブランチは紫、セッションIDは薄い灰色に戻します。',
         title: '初期の色'
-      })
+      }),
+      jsx(SessionIdRows, {})
     ]
   })
 }
