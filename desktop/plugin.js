@@ -18,7 +18,7 @@
  * Percentages are what is LEFT (ccstatusline's invert); the tooltips spell out used %, reset clock,
  * full account and plan, and the whole session id. Click a provider chip to pick another account
  * from Orca's list (the switch goes through Orca's own switcher, so Orca, its terminals and
- * Hermes' next Claude turn all move to it); the ↻ beside it refreshes the usage now. Click the
+ * Hermes' next Claude turn all move to it); the one ↻ at the end of the strip refreshes everything now. Click the
  * session chip to copy the session id. The session chip follows the focused chat (primary
  * or tile), like the bar's own context meter. Model, effort and cwd are not repeated here: the
  * composer's model pill and the bar's workspace item already show them.
@@ -605,7 +605,7 @@ function ProviderChip({ provider, name }) {
     data?.account_error ? `アカウント: ${data.account_error}` : null,
     data?.error ? `取得できない理由: ${data.error}` : null,
     data?.fetched_at ? `取得: ${clockLabel(data.fetched_at)}` : null,
-    'クリックでアカウントを切り替え・↻で今すぐ更新'
+    'クリックでアカウントを切り替え'
   ])
 
   const chip = jsx(Tip, {
@@ -627,34 +627,42 @@ function ProviderChip({ provider, name }) {
     })
   })
 
-  return jsxs('span', {
-    className: 'inline-flex h-full min-w-0 items-center',
+  return jsxs(Popover, {
+    onOpenChange: setOpen,
+    open,
     children: [
-      jsxs(Popover, {
-        onOpenChange: setOpen,
-        open,
-        children: [
-          chip,
-          jsx(PopoverContent, {
-            align: 'start',
-            side: 'top',
-            style: { padding: '6px', width: 'auto' },
-            children: open ? jsx(AccountList, { onDone: () => setOpen(false), provider }) : null
-          })
-        ]
-      }),
-      jsx(Tip, {
-        label: `${name}の使用量を今すぐ取り直す`,
-        children: jsx('button', {
-          'aria-label': `${name}の使用量を今すぐ取り直す`,
-          className: CHIP,
-          onClick: refreshUsage,
-          style: { paddingLeft: '2px', paddingRight: '4px' },
-          type: 'button',
-          children: jsx('span', { style: SOFT, children: '↻' })
-        })
+      chip,
+      jsx(PopoverContent, {
+        align: 'start',
+        side: 'top',
+        style: { padding: '6px', width: 'auto' },
+        children: open ? jsx(AccountList, { onDone: () => setOpen(false), provider }) : null
       })
     ]
+  })
+}
+
+// One ↻ at the end of the strip: Claude and Codex usage and logins (forced past the backend's
+// cache), the account lists, and the session chip's branch and context, all at once.
+function refreshAll() {
+  refreshUsage()
+  void queryClient.invalidateQueries({
+    predicate: query => query.queryKey[0] === ID && query.queryKey[1] !== USAGE_KEY[1]
+  })
+}
+
+const REFRESH_LABEL = 'Claude・Codex・コンテキスト・ブランチを今すぐ取り直す'
+
+function RefreshButton() {
+  return jsx(Tip, {
+    label: REFRESH_LABEL,
+    children: jsx('button', {
+      'aria-label': REFRESH_LABEL,
+      className: CHIP,
+      onClick: refreshAll,
+      type: 'button',
+      children: jsx('span', { style: SOFT, children: '↻' })
+    })
   })
 }
 
@@ -976,6 +984,12 @@ export default {
       area: STATUSBAR_AREAS.left,
       order: 320,
       render: () => jsx(SessionChip, {})
+    })
+    ctx.register({
+      id: 'refresh',
+      area: STATUSBAR_AREAS.left,
+      order: 330,
+      render: () => jsx(RefreshButton, {})
     })
 
     // Settings → Plugins → AI Statusline. Feature-detected so the plugin still loads on hosts
