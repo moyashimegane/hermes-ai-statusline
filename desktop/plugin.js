@@ -395,9 +395,11 @@ function useUsage() {
     enabled: Boolean(rest),
     queryFn: () => rest('/usage'),
     queryKey: USAGE_KEY,
-    refetchInterval: 60_000,
+    // The backend answers from its cache between fetches, so a short poll costs little and an
+    // account switch in Orca (which rewrites the Claude login) reaches the bar within 15 s.
+    refetchInterval: 15_000,
     retry: 1,
-    staleTime: 30_000
+    staleTime: 10_000
   })
 }
 

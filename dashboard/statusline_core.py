@@ -290,11 +290,40 @@ def merge_usage(account: dict, claude: dict, codex: dict) -> dict:
 
 
 _pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="ai-statusline")
+_login_mark: tuple | None = None
+_login_mark_lock = threading.Lock()
+
+
+def _claude_login_mark() -> tuple | None:
+    """Changes whenever the Claude login is rewritten. Orca's account switch writes the config dir's
+    `.credentials.json` (and the keychain); a token refresh rewrites it too. Only the file's stat is read."""
+    executable = _which("claude", CLAUDE_PATHS)
+    env = _claude_env(executable) if executable else dict(os.environ)
+    folder = Path(env["CLAUDE_CONFIG_DIR"]).expanduser() if env.get("CLAUDE_CONFIG_DIR") else HOME / ".claude"
+    try:
+        stat = (folder / ".credentials.json").stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _forget_claude_on_login_change() -> bool:
+    """Drop the cached Claude login and windows once the login changed, so a switch shows on the next poll."""
+    global _login_mark
+    mark = _claude_login_mark()
+    with _login_mark_lock:
+        changed = _login_mark is not None and mark != _login_mark
+        _login_mark = mark
+    if changed:
+        _cache.pop("claude.account", None)
+        _cache.pop("claude.usage", None)
+    return changed
 
 
 def usage_route(params: dict) -> dict:
     """GET /usage[?refresh=1]: the three sources asked in parallel, each behind its own cache."""
     force = str(params.get("refresh", "")) in ("1", "true")
+    _forget_claude_on_login_change()
     account = _pool.submit(_cached, "claude.account", ACCOUNT_TTL, claude_account, force)
     claude = _pool.submit(_cached, "claude.usage", USAGE_TTL, claude_usage, force)
     codex = _pool.submit(_cached, "codex", USAGE_TTL, codex_status, force)
