@@ -2,9 +2,10 @@
  * ai-statusline — Claude Code / Codex plan windows and the focused session's facts, as chips in the
  * app's bottom status bar (left cluster, after the workspace item):
  *
+ *   ↻
+ *   Ctx 23% · ⎇ <branch> · <session id>
  *   Claude 5h 83% (3h12m) · 1w 79% (5d18h) · Fable 100% (5d18h) · <account>
  *   Codex 5h 71% (2h13m) · 1w 16% (4d22h) · <account>
- *   Ctx 23% · ⎇ <branch> · <session id>
  *
  * Settings → Plugins → AI Statusline (saved with ctx.storage):
  * - Colors, one per item, from the theme palette or a custom color. Defaults: Claude orange, Codex
@@ -18,7 +19,7 @@
  * Percentages are what is LEFT (ccstatusline's invert); the tooltips spell out used %, reset clock,
  * full account and plan, and the whole session id. Click a provider chip to pick another account
  * from Orca's list (the switch goes through Orca's own switcher, so Orca, its terminals and
- * Hermes' next Claude turn all move to it); the one ↻ at the end of the strip refreshes everything
+ * Hermes' next Claude turn all move to it); the one ↻ at the head of the strip refreshes everything
  * now. Click the session chip to copy the session id. The session chip follows the focused chat (primary
  * or tile), like the bar's own context meter. Model, effort and cwd are not repeated here: the
  * composer's model pill and the bar's workspace item already show them.
@@ -642,7 +643,7 @@ function ProviderChip({ provider, name }) {
   })
 }
 
-// One ↻ at the end of the strip: Claude and Codex usage and logins (forced past the backend's
+// One ↻ at the head of the strip: Claude and Codex usage and logins (forced past the backend's
 // cache), the account lists, and the session chip's branch and context, all at once.
 function refreshAll() {
   refreshUsage()
@@ -967,29 +968,30 @@ export default {
       void queryClient.invalidateQueries({ queryKey: USAGE_KEY })
     })
 
+    // Left to right: ↻, the session (Ctx · branch · id), Claude, Codex.
+    ctx.register({
+      id: 'refresh',
+      area: STATUSBAR_AREAS.left,
+      order: 300,
+      render: () => jsx(RefreshButton, {})
+    })
+    ctx.register({
+      id: 'session',
+      area: STATUSBAR_AREAS.left,
+      order: 310,
+      render: () => jsx(SessionChip, {})
+    })
     ctx.register({
       id: 'claude-usage',
       area: STATUSBAR_AREAS.left,
-      order: 300,
+      order: 320,
       render: () => jsx(ProviderChip, { name: 'Claude', provider: 'claude' })
     })
     ctx.register({
       id: 'codex-usage',
       area: STATUSBAR_AREAS.left,
-      order: 310,
-      render: () => jsx(ProviderChip, { name: 'Codex', provider: 'codex' })
-    })
-    ctx.register({
-      id: 'session',
-      area: STATUSBAR_AREAS.left,
-      order: 320,
-      render: () => jsx(SessionChip, {})
-    })
-    ctx.register({
-      id: 'refresh',
-      area: STATUSBAR_AREAS.left,
       order: 330,
-      render: () => jsx(RefreshButton, {})
+      render: () => jsx(ProviderChip, { name: 'Codex', provider: 'codex' })
     })
 
     // Settings → Plugins → AI Statusline. Feature-detected so the plugin still loads on hosts
