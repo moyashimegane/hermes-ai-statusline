@@ -371,14 +371,28 @@ function useNow(ms) {
   return now
 }
 
-// Tooltip body: one row per entry, unwrapped. The bubble caps its width (24rem), so a row that can
-// outgrow it (the 70-character session id) is passed as a node that wraps itself.
+// Tooltip body: one row per entry. A row longer than the bubble wraps instead of running past its
+// edge (the app's bubble is capped at 24rem; TIP_STYLE widens it for these tips). A row given as
+// { text, sub: true } is a continuation of the row above, indented.
 function lines(rows) {
   return jsx('div', {
-    style: { display: 'flex', flexDirection: 'column', gap: '2px', whiteSpace: 'nowrap' },
-    children: rows.filter(Boolean).map((row, index) => jsx('div', { children: row }, index))
+    style: { display: 'flex', flexDirection: 'column', gap: '2px', whiteSpace: 'normal', overflowWrap: 'anywhere' },
+    children: rows
+      .filter(Boolean)
+      .map((row, index) =>
+        row && typeof row === 'object' && 'sub' in row
+          ? jsx('div', { style: { paddingLeft: '1em', opacity: 0.8 }, children: row.text }, index)
+          : jsx('div', { children: row }, index)
+      )
   })
 }
+
+// Wider bubble than the app's 24rem for the plan and session tips, still inside the window.
+const TIP_STYLE = { maxWidth: 'min(34rem, calc(100vw - 1.5rem))' }
+
+// A provider chip is clicked to switch accounts, so its details wait for a lingering hover instead
+// of popping up on the way to the click (the app's default is 200 ms).
+const PROVIDER_TIP_DELAY_MS = 800
 
 function wrapping(text) {
   return jsx('div', { style: { ...MONO, overflowWrap: 'anywhere', whiteSpace: 'normal' }, children: text })
@@ -565,11 +579,13 @@ function ProviderChip({ provider, name }) {
   }
 
   const tip = lines([
-    ...windows.map(win => {
+    ...windows.flatMap(win => {
       const left = leftPercent(win)
-      const reset = win.resets_at ? `・リセット ${clockLabel(win.resets_at)}（あと${untilLabel(win.resets_at, now)}）` : ''
+      const head = `${win.label}: 残り${left}%（使用${100 - left}%）`
 
-      return `${win.label}: 残り${left}%（使用${100 - left}%）${reset}`
+      return win.resets_at
+        ? [head, { sub: true, text: `リセット ${clockLabel(win.resets_at)}（あと${untilLabel(win.resets_at, now)}）` }]
+        : [head]
     }),
     data?.email ? `アカウント: ${data.email}${data.plan ? `（${data.plan}）` : ''}` : null,
     data?.account_error ? `アカウント: ${data.account_error}` : null,
@@ -579,7 +595,9 @@ function ProviderChip({ provider, name }) {
   ])
 
   const chip = jsx(Tip, {
+    delayDuration: PROVIDER_TIP_DELAY_MS,
     label: open ? null : tip,
+    style: TIP_STYLE,
     children: jsx(PopoverTrigger, {
       asChild: true,
       children: jsx('button', {
@@ -768,6 +786,7 @@ function SessionChip() {
 
   return jsx(Tip, {
     label: tip,
+    style: TIP_STYLE,
     children: jsx('button', {
       className: CHIP,
       onClick: () => {
