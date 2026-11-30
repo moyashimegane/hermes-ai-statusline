@@ -8,6 +8,7 @@
  *   Codex 5h 71% (2h13m) · 1w 16% (4d22h) · <account>
  *
  * Settings → Plugins → AI Statusline (saved with ctx.storage):
+ * - The order of those four in the bar, left to right. Default: as above.
  * - Colors, one per item, from the theme palette or a custom color. Defaults: Claude orange, Codex
  *   blue, context green, branch purple, session id dim. A whole provider chip takes its color
  *   (labels, resets and account fainter); a plan percentage turns bold amber at 30% left and bold
@@ -19,8 +20,7 @@
  * Percentages are what is LEFT (ccstatusline's invert); the tooltips spell out used %, reset clock,
  * full account and plan, and the whole session id. Click a provider chip to pick another account
  * from Orca's list (the switch goes through Orca's own switcher, so Orca, its terminals and
- * Hermes' next Claude turn all move to it); the one ↻ at the head of the strip refreshes everything
- * now. Click the session chip to copy the session id. The session chip follows the focused chat (primary
+ * Hermes' next Claude turn all move to it); the one ↻ refreshes everything now. Click the session chip to copy the session id. The session chip follows the focused chat (primary
  * or tile), like the bar's own context meter. Model, effort and cwd are not repeated here: the
  * composer's model pill and the bar's workspace item already show them.
  *
@@ -174,11 +174,30 @@ const DEFAULT_SESSION_ID = { mode: 'head', length: 14 }
 // What the session id preview shows when no chat is focused.
 const SAMPLE_SESSION_ID = 'local-ffcaea7cdfe066da45e8c5edd570f576d9e53b55064339575b3d915325a07dea'
 
+// The bar's items, in the order they start in. Each is drawn in one of the slots registered in
+// register(), so a new order shows at once, without registering anything again.
+const BAR_PARTS = [
+  { key: 'refresh', title: '↻（まとめて取り直す）' },
+  { key: 'session', title: 'Ctx・ブランチ・セッションID' },
+  { key: 'claude', title: 'Claude' },
+  { key: 'codex', title: 'Codex' }
+]
+
+const DEFAULT_ORDER = BAR_PARTS.map(part => part.key)
+
 const $prefs = atom({
   colors: { ...DEFAULT_COLORS },
   custom: { ...DEFAULT_CUSTOM },
-  sessionId: { ...DEFAULT_SESSION_ID }
+  sessionId: { ...DEFAULT_SESSION_ID },
+  order: [...DEFAULT_ORDER]
 })
+
+// A saved order, cleaned: unknown or repeated keys dropped, missing ones added at the end.
+function cleanOrder(saved) {
+  const kept = Array.isArray(saved) ? saved.filter((key, index) => DEFAULT_ORDER.includes(key) && saved.indexOf(key) === index) : []
+
+  return [...kept, ...DEFAULT_ORDER.filter(key => !kept.includes(key))]
+}
 
 function loadPrefs() {
   const colors = { ...DEFAULT_COLORS }
@@ -206,7 +225,7 @@ function loadPrefs() {
     sessionId.length = savedSessionId.length
   }
 
-  $prefs.set({ colors, custom, sessionId })
+  $prefs.set({ colors, custom, sessionId, order: cleanOrder(storage?.get('order', null)) })
 }
 
 function savePrefs(next) {
@@ -214,6 +233,7 @@ function savePrefs(next) {
   storage?.set('colors', next.colors)
   storage?.set('customColors', next.custom)
   storage?.set('sessionId', next.sessionId)
+  storage?.set('order', next.order)
 }
 
 function setColor(key, id) {
@@ -236,6 +256,24 @@ function setSessionId(patch) {
   const prefs = $prefs.get()
 
   savePrefs({ ...prefs, sessionId: { ...prefs.sessionId, ...patch } })
+}
+
+// Swap the item at `index` with its neighbour `step` (-1 left, +1 right) away.
+function moveBarPart(index, step) {
+  const prefs = $prefs.get()
+  const order = [...prefs.order]
+  const other = index + step
+
+  if (other < 0 || other >= order.length) {
+    return
+  }
+
+  ;[order[index], order[other]] = [order[other], order[index]]
+  savePrefs({ ...prefs, order })
+}
+
+function resetOrder() {
+  savePrefs({ ...$prefs.get(), order: [...DEFAULT_ORDER] })
 }
 
 function resetColors() {
@@ -643,7 +681,7 @@ function ProviderChip({ provider, name }) {
   })
 }
 
-// One ↻ at the head of the strip: Claude and Codex usage and logins (forced past the backend's
+// One ↻ for the whole strip: Claude and Codex usage and logins (forced past the backend's
 // cache), the account lists, and the session chip's branch and context, all at once.
 function refreshAll() {
   refreshUsage()
@@ -665,6 +703,30 @@ function RefreshButton() {
       children: jsx('span', { style: SOFT, children: '↻' })
     })
   })
+}
+
+// One position in the bar: draws whichever item the saved order puts there.
+function BarSlot({ index }) {
+  const prefs = useValue($prefs)
+  const key = prefs.order[index]
+
+  if (key === 'refresh') {
+    return jsx(RefreshButton, {})
+  }
+
+  if (key === 'session') {
+    return jsx(SessionChip, {})
+  }
+
+  if (key === 'claude') {
+    return jsx(ProviderChip, { name: 'Claude', provider: 'claude' })
+  }
+
+  if (key === 'codex') {
+    return jsx(ProviderChip, { name: 'Codex', provider: 'codex' })
+  }
+
+  return null
 }
 
 // ── focused session ───────────────────────────────────────────────────
@@ -928,9 +990,63 @@ function SessionIdRows() {
   })
 }
 
+function OrderRows() {
+  const prefs = useValue($prefs)
+  const last = prefs.order.length - 1
+
+  return jsxs('div', {
+    children: [
+      jsx(ListRow, {
+        description:
+          '一番下のバーに出す順番です。上から順に、バーの左から並びます。↑↓で入れ替えるとすぐバーに反映され、再起動しても残ります。アプリの項目（ワークスペースなど）より前には出せません。',
+        title: '並び順',
+        wide: true
+      }),
+      ...prefs.order.map((key, index) => {
+        const title = BAR_PARTS.find(part => part.key === key)?.title || key
+
+        return jsx(
+          ListRow,
+          {
+            action: jsxs('div', {
+              style: { alignItems: 'center', display: 'flex', gap: '4px' },
+              children: [
+                jsx(Button, {
+                  'aria-label': `${title}を左へ`,
+                  disabled: index === 0,
+                  onClick: () => moveBarPart(index, -1),
+                  size: 'icon-sm',
+                  variant: 'outline',
+                  children: '↑'
+                }),
+                jsx(Button, {
+                  'aria-label': `${title}を右へ`,
+                  disabled: index === last,
+                  onClick: () => moveBarPart(index, 1),
+                  size: 'icon-sm',
+                  variant: 'outline',
+                  children: '↓'
+                })
+              ]
+            }),
+            title: `${index + 1}. ${title}`
+          },
+          key
+        )
+      }),
+      jsx(ListRow, {
+        action: jsx(Button, { onClick: resetOrder, size: 'sm', variant: 'outline', children: '初期の並びに戻す' }),
+        description: '左から↻・Ctx・Claude・Codexに戻します。',
+        title: '初期の並び'
+      })
+    ]
+  })
+}
+
 function SettingsPage() {
   return jsxs('div', {
     children: [
+      jsx(OrderRows, {}),
       jsx(ListRow, {
         description:
           '一番下のバーに出すClaude・Codex・コンテキスト・ブランチ・セッションIDの色です。選ぶとすぐバーに反映され、再起動しても残ります。警告の色（残り30%以下・Ctx 70%以上は黄、残り10%以下・Ctx 90%以上は赤）は変わりません。',
@@ -968,30 +1084,14 @@ export default {
       void queryClient.invalidateQueries({ queryKey: USAGE_KEY })
     })
 
-    // Left to right: ↻, the session (Ctx · branch · id), Claude, Codex.
-    ctx.register({
-      id: 'refresh',
-      area: STATUSBAR_AREAS.left,
-      order: 300,
-      render: () => jsx(RefreshButton, {})
-    })
-    ctx.register({
-      id: 'session',
-      area: STATUSBAR_AREAS.left,
-      order: 310,
-      render: () => jsx(SessionChip, {})
-    })
-    ctx.register({
-      id: 'claude-usage',
-      area: STATUSBAR_AREAS.left,
-      order: 320,
-      render: () => jsx(ProviderChip, { name: 'Claude', provider: 'claude' })
-    })
-    ctx.register({
-      id: 'codex-usage',
-      area: STATUSBAR_AREAS.left,
-      order: 330,
-      render: () => jsx(ProviderChip, { name: 'Codex', provider: 'codex' })
+    // Fixed slots, left to right; each draws the item the saved order puts there (BarSlot).
+    BAR_PARTS.forEach((_, index) => {
+      ctx.register({
+        id: `slot-${index + 1}`,
+        area: STATUSBAR_AREAS.left,
+        order: 300 + index * 10,
+        render: () => jsx(BarSlot, { index })
+      })
     })
 
     // Settings → Plugins → AI Statusline. Feature-detected so the plugin still loads on hosts
