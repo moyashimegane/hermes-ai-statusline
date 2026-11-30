@@ -18,8 +18,8 @@
  * Percentages are what is LEFT (ccstatusline's invert); the tooltips spell out used %, reset clock,
  * full account and plan, and the whole session id. Click a provider chip to pick another account
  * from Orca's list (the switch goes through Orca's own switcher, so Orca, its terminals and
- * Hermes' next Claude turn all move to it); the ↻ beside it refreshes the usage now. Click the
- * session chip to copy the session id. The session chip follows the focused chat (primary
+ * Hermes' next Claude turn all move to it); the one ↻ at the end of the strip refreshes everything
+ * now. Click the session chip to copy the session id. The session chip follows the focused chat (primary
  * or tile), like the bar's own context meter. Model, effort and cwd are not repeated here: the
  * composer's model pill and the bar's workspace item already show them.
  *
@@ -371,14 +371,47 @@ function useNow(ms) {
   return now
 }
 
-// Tooltip body: one row per entry, unwrapped. The bubble caps its width (24rem), so a row that can
-// outgrow it (the 70-character session id) is passed as a node that wraps itself.
+// Tooltip body: one row per entry. TIP_STYLE lets the bubble grow to its longest row, so every row
+// stays on one line; only a row wider than the window wraps instead of running past its edge.
 function lines(rows) {
   return jsx('div', {
-    style: { display: 'flex', flexDirection: 'column', gap: '2px', whiteSpace: 'nowrap' },
+    style: { display: 'flex', flexDirection: 'column', gap: '2px', whiteSpace: 'normal', overflowWrap: 'anywhere' },
     children: rows.filter(Boolean).map((row, index) => jsx('div', { children: row }, index))
   })
 }
+
+// The plan windows as a table, so the percentages, reset clocks and remaining times line up in
+// columns (tabular digits; numbers right-aligned).
+function windowTable(windows, now) {
+  const right = { textAlign: 'right' }
+
+  return jsx('div', {
+    style: {
+      columnGap: '0.4em',
+      display: 'grid',
+      fontVariantNumeric: 'tabular-nums',
+      gridTemplateColumns: 'repeat(6, max-content)',
+      rowGap: '2px',
+      whiteSpace: 'nowrap'
+    },
+    children: windows.flatMap(win => {
+      const left = leftPercent(win)
+      const reset = Boolean(win.resets_at)
+
+      return [
+        jsx('span', { children: `${win.label}:` }, `${win.key}-label`),
+        jsx('span', { style: right, children: `残り${left}%` }, `${win.key}-left`),
+        jsx('span', { style: right, children: `（使用${100 - left}%）` }, `${win.key}-used`),
+        jsx('span', { children: reset ? 'リセット' : '' }, `${win.key}-reset`),
+        jsx('span', { style: right, children: reset ? clockLabel(win.resets_at) : '' }, `${win.key}-clock`),
+        jsx('span', { style: right, children: reset ? `（${untilLabel(win.resets_at, now)}）` : '' }, `${win.key}-until`)
+      ]
+    })
+  })
+}
+
+// The app caps a bubble at 24rem; these tips take the width of their longest row, up to the window.
+const TIP_STYLE = { maxWidth: 'calc(100vw - 1.5rem)', width: 'max-content' }
 
 function wrapping(text) {
   return jsx('div', { style: { ...MONO, overflowWrap: 'anywhere', whiteSpace: 'normal' }, children: text })
@@ -419,6 +452,8 @@ async function selectAccount(provider, row) {
   host.notify({ kind: 'success', message: `切り替えました: ${row.email || row.label}` })
   refreshUsage()
 }
+
+const PRODUCT = { claude: 'Claude Code', codex: 'Codex' }
 
 const MENU_ROW =
   'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-(--chrome-action-hover) disabled:opacity-50'
@@ -465,7 +500,7 @@ function AccountList({ provider, onDone }) {
   return jsxs('div', {
     style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: '16rem' },
     children: [
-      jsx('div', { className: 'px-2 pb-1 text-[0.6875rem]', style: { color: 'var(--ui-text-tertiary)' }, children: 'Orcaのアカウント' }),
+      jsx('div', { className: 'px-2 pb-1 text-[0.6875rem]', style: { color: 'var(--ui-text-tertiary)' }, children: `${PRODUCT[provider]}のアカウント` }),
       ...rows.map(row =>
         jsxs(
           'button',
@@ -565,21 +600,17 @@ function ProviderChip({ provider, name }) {
   }
 
   const tip = lines([
-    ...windows.map(win => {
-      const left = leftPercent(win)
-      const reset = win.resets_at ? `・リセット ${clockLabel(win.resets_at)}（あと${untilLabel(win.resets_at, now)}）` : ''
-
-      return `${win.label}: 残り${left}%（使用${100 - left}%）${reset}`
-    }),
+    windows.length ? windowTable(windows, now) : null,
     data?.email ? `アカウント: ${data.email}${data.plan ? `（${data.plan}）` : ''}` : null,
     data?.account_error ? `アカウント: ${data.account_error}` : null,
     data?.error ? `取得できない理由: ${data.error}` : null,
     data?.fetched_at ? `取得: ${clockLabel(data.fetched_at)}` : null,
-    'クリックでアカウントを切り替え・↻で今すぐ更新'
+    'クリックでアカウントを切り替え'
   ])
 
   const chip = jsx(Tip, {
     label: open ? null : tip,
+    style: TIP_STYLE,
     children: jsx(PopoverTrigger, {
       asChild: true,
       children: jsx('button', {
@@ -596,34 +627,42 @@ function ProviderChip({ provider, name }) {
     })
   })
 
-  return jsxs('span', {
-    className: 'inline-flex h-full min-w-0 items-center',
+  return jsxs(Popover, {
+    onOpenChange: setOpen,
+    open,
     children: [
-      jsxs(Popover, {
-        onOpenChange: setOpen,
-        open,
-        children: [
-          chip,
-          jsx(PopoverContent, {
-            align: 'start',
-            side: 'top',
-            style: { padding: '6px', width: 'auto' },
-            children: open ? jsx(AccountList, { onDone: () => setOpen(false), provider }) : null
-          })
-        ]
-      }),
-      jsx(Tip, {
-        label: `${name}の使用量を今すぐ取り直す`,
-        children: jsx('button', {
-          'aria-label': `${name}の使用量を今すぐ取り直す`,
-          className: CHIP,
-          onClick: refreshUsage,
-          style: { paddingLeft: '2px', paddingRight: '4px' },
-          type: 'button',
-          children: jsx('span', { style: SOFT, children: '↻' })
-        })
+      chip,
+      jsx(PopoverContent, {
+        align: 'start',
+        side: 'top',
+        style: { padding: '6px', width: 'auto' },
+        children: open ? jsx(AccountList, { onDone: () => setOpen(false), provider }) : null
       })
     ]
+  })
+}
+
+// One ↻ at the end of the strip: Claude and Codex usage and logins (forced past the backend's
+// cache), the account lists, and the session chip's branch and context, all at once.
+function refreshAll() {
+  refreshUsage()
+  void queryClient.invalidateQueries({
+    predicate: query => query.queryKey[0] === ID && query.queryKey[1] !== USAGE_KEY[1]
+  })
+}
+
+const REFRESH_LABEL = 'Claude・Codex・コンテキスト・ブランチを今すぐ取り直す'
+
+function RefreshButton() {
+  return jsx(Tip, {
+    label: REFRESH_LABEL,
+    children: jsx('button', {
+      'aria-label': REFRESH_LABEL,
+      className: CHIP,
+      onClick: refreshAll,
+      type: 'button',
+      children: jsx('span', { style: SOFT, children: '↻' })
+    })
   })
 }
 
@@ -768,6 +807,7 @@ function SessionChip() {
 
   return jsx(Tip, {
     label: tip,
+    style: TIP_STYLE,
     children: jsx('button', {
       className: CHIP,
       onClick: () => {
@@ -944,6 +984,12 @@ export default {
       area: STATUSBAR_AREAS.left,
       order: 320,
       render: () => jsx(SessionChip, {})
+    })
+    ctx.register({
+      id: 'refresh',
+      area: STATUSBAR_AREAS.left,
+      order: 330,
+      render: () => jsx(RefreshButton, {})
     })
 
     // Settings → Plugins → AI Statusline. Feature-detected so the plugin still loads on hosts
