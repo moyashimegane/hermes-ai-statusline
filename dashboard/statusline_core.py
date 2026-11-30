@@ -17,11 +17,13 @@ import json
 import os
 import queue
 import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -378,4 +380,103 @@ def session_route(params: dict) -> dict:
     return _cached(f"session:{sid}", SESSION_TTL, lambda: stored_session(sid))
 
 
-ROUTES = {"usage": usage_route, "git": git_route, "session": session_route}
+# ── Orca accounts (list and switch, the way Orca's own switcher does) ───
+
+ORCA_RUNTIME = HOME / "Library/Application Support/orca/orca-runtime.json"
+ORCA_TIMEOUT = 20
+ORCA_SELECT = {"claude": "accounts.selectClaude", "codex": "accounts.selectCodex"}
+
+
+def _orca_rpc(method: str, params: dict):
+    """One request to the running Orca over its local socket, with the owner token Orca writes to
+    orca-runtime.json for its own `orca` CLI. The token is read per request and never returned."""
+    try:
+        meta = json.loads(ORCA_RUNTIME.read_text())
+    except (OSError, ValueError):
+        raise RuntimeError("Orcaが動いていません")
+    path = next((t.get("endpoint") for t in meta.get("transports") or [] if t.get("kind") == "unix"), None)
+    token = meta.get("authToken")
+    if not path or not token:
+        raise RuntimeError("Orcaの接続先が見つかりません")
+    request_id = str(uuid.uuid4())
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(ORCA_TIMEOUT)
+        try:
+            sock.connect(path)
+        except OSError:
+            raise RuntimeError("Orcaにつながりません（Orcaが閉じています）")
+        sock.sendall((json.dumps({"id": request_id, "authToken": token, "method": method, "params": params}) + "\n").encode())
+        buffer = b""
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                raise RuntimeError("Orcaが答えずに接続を閉じました")
+            buffer += chunk
+            while b"\n" in buffer:
+                line, buffer = buffer.split(b"\n", 1)
+                if not line.strip():
+                    continue
+                frame = json.loads(line)
+                if "_keepalive" in frame:
+                    continue
+                if frame.get("id") != request_id:
+                    raise RuntimeError("Orcaから別の要求への答えが返りました")
+                if not frame.get("ok"):
+                    error = frame.get("error")
+                    message = error.get("message") or error.get("code") if isinstance(error, dict) else error
+                    raise RuntimeError(f"Orca: {message}")
+                return frame.get("result")
+
+
+def _accounts_view(snapshot: dict) -> dict:
+    """Orca's accounts snapshot cut to what the bar shows: per provider, the host's accounts (WSL ones
+    left out) with the active one marked, and Codex's system-default login (~/.codex) when it has one."""
+    view = {}
+    for provider in ORCA_SELECT:
+        part = (snapshot or {}).get(provider) or {}
+        by_runtime = part.get("activeAccountIdsByRuntime") or {}
+        active = by_runtime.get("host") if "host" in by_runtime else part.get("activeAccountId")
+        active = active if isinstance(active, str) else None
+        accounts = [{"id": a["id"], "email": a.get("email") or a["id"], "active": a["id"] == active}
+                    for a in part.get("accounts") or []
+                    if a.get("id") and (a.get("managedAuthRuntime") or a.get("managedHomeRuntime") or "host") == "host"]
+        system = part.get("systemDefault")
+        view[provider] = {
+            "accounts": accounts,
+            "system": ({"email": system.get("email"), "active": active is None}
+                       if isinstance(system, dict) and system.get("hasAuth") else None),
+        }
+    return view
+
+
+def accounts_route(params: dict) -> dict:
+    """GET /accounts: Orca's Claude and Codex accounts and which one is selected (no usage refresh)."""
+    try:
+        return _accounts_view(_orca_rpc("accounts.list", {"refreshUsage": False}))
+    except Exception as error:
+        return {"error": str(error)[:200]}
+
+
+def select_route(params: dict) -> dict:
+    """GET /select?provider=claude|codex&id=<account id>|system: switch the way Orca's own switcher does
+    (Orca writes the shared login; Hermes' next Claude turn runs on it), then drop the cached figures."""
+    provider = str(params.get("provider", ""))
+    account = str(params.get("id", ""))
+    if provider not in ORCA_SELECT or not account:
+        return {"error": "provider と id が要ります"}
+    try:
+        _orca_rpc(ORCA_SELECT[provider], {"accountId": None if account == "system" else account})
+        view = _accounts_view(_orca_rpc("accounts.list", {"refreshUsage": False}))
+    except Exception as error:
+        return {"error": str(error)[:200]}
+    if provider == "claude":
+        _forget_claude_on_login_change()
+        _cache.pop("claude.account", None)
+        _cache.pop("claude.usage", None)
+    else:
+        _cache.pop("codex", None)
+    return {"ok": True, "accounts": view}
+
+
+ROUTES = {"usage": usage_route, "git": git_route, "session": session_route,
+          "accounts": accounts_route, "select": select_route}

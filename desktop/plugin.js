@@ -16,8 +16,10 @@
  *   many characters the elided forms keep. Default: the first 14 characters.
  *
  * Percentages are what is LEFT (ccstatusline's invert); the tooltips spell out used %, reset clock,
- * full account and plan, and the whole session id. Click a provider chip to refresh the usage now;
- * click the session chip to copy the session id. The session chip follows the focused chat (primary
+ * full account and plan, and the whole session id. Click a provider chip to pick another account
+ * from Orca's list (the switch goes through Orca's own switcher, so Orca, its terminals and
+ * Hermes' next Claude turn all move to it); the ↻ beside it refreshes the usage now. Click the
+ * session chip to copy the session id. The session chip follows the focused chat (primary
  * or tile), like the bar's own context meter. Model, effort and cwd are not repeated here: the
  * composer's model pill and the bar's workspace item already show them.
  *
@@ -40,6 +42,9 @@ import {
   compactNumber,
   host,
   ListRow,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   queryClient,
   SegmentedControl,
   Select,
@@ -58,6 +63,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 
 const ID = 'ai-statusline'
 const USAGE_KEY = [ID, 'usage']
+const ACCOUNTS_KEY = [ID, 'accounts']
 const MAX_SESSIONS = 64
 
 // Bound in register(): ctx.rest is scoped to /api/plugins/ai-statusline; ctx.storage is this
@@ -390,6 +396,103 @@ function refreshUsage() {
     .catch(error => host.notifyError(error, '使用量を更新できませんでした'))
 }
 
+// ── accounts (Orca's list; the switch goes through Orca) ───────────────
+
+function useAccounts() {
+  return useQuery({
+    enabled: Boolean(rest),
+    queryFn: () => rest('/accounts'),
+    queryKey: ACCOUNTS_KEY,
+    retry: false,
+    staleTime: 5_000
+  })
+}
+
+async function selectAccount(provider, row) {
+  const data = await rest(`/select?provider=${provider}&id=${encodeURIComponent(row.id || 'system')}`)
+
+  if (data?.error) {
+    throw new Error(data.error)
+  }
+
+  queryClient.setQueryData(ACCOUNTS_KEY, data.accounts)
+  host.notify({ kind: 'success', message: `切り替えました: ${row.email || row.label}` })
+  refreshUsage()
+}
+
+const MENU_ROW =
+  'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-(--chrome-action-hover) disabled:opacity-50'
+
+function AccountList({ provider, onDone }) {
+  const accounts = useAccounts()
+  const [busy, setBusy] = useState(null)
+  const note = text => jsx('div', { className: 'px-2 py-1.5 text-xs', style: { color: 'var(--ui-text-secondary)' }, children: text })
+
+  if (accounts.isLoading) {
+    return note('読み込み中…')
+  }
+
+  const data = accounts.data
+
+  if (!data || data.error || accounts.isError) {
+    return note(`Orcaから一覧を取れません: ${data?.error || accounts.error?.message || ''}`)
+  }
+
+  const part = data[provider] || { accounts: [] }
+  const rows = [
+    ...(part.system ? [{ id: null, email: part.system.email, label: 'システムの既定（~/.codex）', active: part.system.active }] : []),
+    ...part.accounts
+  ]
+
+  if (!rows.length) {
+    return note('Orcaに登録されたアカウントがありません')
+  }
+
+  const choose = row => {
+    if (row.active) {
+      onDone()
+
+      return
+    }
+
+    setBusy(row.id || 'system')
+    selectAccount(provider, row)
+      .then(onDone)
+      .catch(error => host.notifyError(error, 'アカウントを切り替えられませんでした'))
+      .finally(() => setBusy(null))
+  }
+
+  return jsxs('div', {
+    style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: '16rem' },
+    children: [
+      jsx('div', { className: 'px-2 pb-1 text-[0.6875rem]', style: { color: 'var(--ui-text-tertiary)' }, children: 'Orcaのアカウント' }),
+      ...rows.map(row =>
+        jsxs(
+          'button',
+          {
+            className: MENU_ROW,
+            disabled: busy !== null,
+            onClick: () => choose(row),
+            type: 'button',
+            children: [
+              jsx('span', { style: { width: '1em', textAlign: 'center' }, children: row.active ? '✓' : '' }),
+              jsxs('span', {
+                style: { display: 'flex', flexDirection: 'column', minWidth: 0 },
+                children: [
+                  jsx('span', { style: { overflowWrap: 'anywhere' }, children: row.email || row.label }),
+                  row.label ? jsx('span', { style: { color: 'var(--ui-text-tertiary)' }, children: row.label }) : null
+                ]
+              }),
+              busy === (row.id || 'system') ? jsx('span', { style: { marginLeft: 'auto' }, children: '…' }) : null
+            ]
+          },
+          row.id || 'system'
+        )
+      )
+    ]
+  })
+}
+
 function useUsage() {
   return useQuery({
     enabled: Boolean(rest),
@@ -404,6 +507,7 @@ function useUsage() {
 }
 
 function ProviderChip({ provider, name }) {
+  const [open, setOpen] = useState(false)
   const now = useNow(30_000)
   const usage = useUsage()
   const prefs = useValue($prefs)
@@ -471,23 +575,55 @@ function ProviderChip({ provider, name }) {
     data?.account_error ? `アカウント: ${data.account_error}` : null,
     data?.error ? `取得できない理由: ${data.error}` : null,
     data?.fetched_at ? `取得: ${clockLabel(data.fetched_at)}` : null,
-    'クリックで今すぐ更新'
+    'クリックでアカウントを切り替え・↻で今すぐ更新'
   ])
 
-  return jsx(Tip, {
-    label: tip,
-    children: jsx('button', {
-      className: CHIP,
-      onClick: refreshUsage,
-      type: 'button',
-      // The color sits on this inner span: the chip's own class sets the bar's gray, and two
-      // Tailwind text colors on one element would race on stylesheet order.
-      children: jsx('span', {
-        className: ['truncate', tone.className].filter(Boolean).join(' '),
-        style: tone.style,
-        children: parts
+  const chip = jsx(Tip, {
+    label: open ? null : tip,
+    children: jsx(PopoverTrigger, {
+      asChild: true,
+      children: jsx('button', {
+        className: CHIP,
+        type: 'button',
+        // The color sits on this inner span: the chip's own class sets the bar's gray, and two
+        // Tailwind text colors on one element would race on stylesheet order.
+        children: jsx('span', {
+          className: ['truncate', tone.className].filter(Boolean).join(' '),
+          style: tone.style,
+          children: parts
+        })
       })
     })
+  })
+
+  return jsxs('span', {
+    className: 'inline-flex h-full min-w-0 items-center',
+    children: [
+      jsxs(Popover, {
+        onOpenChange: setOpen,
+        open,
+        children: [
+          chip,
+          jsx(PopoverContent, {
+            align: 'start',
+            side: 'top',
+            style: { padding: '6px', width: 'auto' },
+            children: open ? jsx(AccountList, { onDone: () => setOpen(false), provider }) : null
+          })
+        ]
+      }),
+      jsx(Tip, {
+        label: `${name}の使用量を今すぐ取り直す`,
+        children: jsx('button', {
+          'aria-label': `${name}の使用量を今すぐ取り直す`,
+          className: CHIP,
+          onClick: refreshUsage,
+          style: { paddingLeft: '2px', paddingRight: '4px' },
+          type: 'button',
+          children: jsx('span', { style: SOFT, children: '↻' })
+        })
+      })
+    ]
   })
 }
 
