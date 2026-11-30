@@ -380,12 +380,38 @@ function lines(rows) {
   })
 }
 
+// The plan windows as a table, so the percentages, reset clocks and remaining times line up in
+// columns (tabular digits; numbers right-aligned).
+function windowTable(windows, now) {
+  const right = { textAlign: 'right' }
+
+  return jsx('div', {
+    style: {
+      columnGap: '0.4em',
+      display: 'grid',
+      fontVariantNumeric: 'tabular-nums',
+      gridTemplateColumns: 'repeat(6, max-content)',
+      rowGap: '2px',
+      whiteSpace: 'nowrap'
+    },
+    children: windows.flatMap(win => {
+      const left = leftPercent(win)
+      const reset = Boolean(win.resets_at)
+
+      return [
+        jsx('span', { children: `${win.label}:` }, `${win.key}-label`),
+        jsx('span', { style: right, children: `残り${left}%` }, `${win.key}-left`),
+        jsx('span', { style: right, children: `（使用${100 - left}%）` }, `${win.key}-used`),
+        jsx('span', { children: reset ? 'リセット' : '' }, `${win.key}-reset`),
+        jsx('span', { style: right, children: reset ? clockLabel(win.resets_at) : '' }, `${win.key}-clock`),
+        jsx('span', { style: right, children: reset ? `（${untilLabel(win.resets_at, now)}）` : '' }, `${win.key}-until`)
+      ]
+    })
+  })
+}
+
 // The app caps a bubble at 24rem; these tips take the width of their longest row, up to the window.
 const TIP_STYLE = { maxWidth: 'calc(100vw - 1.5rem)', width: 'max-content' }
-
-// A provider chip is clicked to switch accounts, so its details wait for a lingering hover instead
-// of popping up on the way to the click (the app's default is 200 ms).
-const PROVIDER_TIP_DELAY_MS = 800
 
 function wrapping(text) {
   return jsx('div', { style: { ...MONO, overflowWrap: 'anywhere', whiteSpace: 'normal' }, children: text })
@@ -426,6 +452,8 @@ async function selectAccount(provider, row) {
   host.notify({ kind: 'success', message: `切り替えました: ${row.email || row.label}` })
   refreshUsage()
 }
+
+const PRODUCT = { claude: 'Claude Code', codex: 'Codex' }
 
 const MENU_ROW =
   'flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-(--chrome-action-hover) disabled:opacity-50'
@@ -472,7 +500,7 @@ function AccountList({ provider, onDone }) {
   return jsxs('div', {
     style: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: '16rem' },
     children: [
-      jsx('div', { className: 'px-2 pb-1 text-[0.6875rem]', style: { color: 'var(--ui-text-tertiary)' }, children: 'Orcaのアカウント' }),
+      jsx('div', { className: 'px-2 pb-1 text-[0.6875rem]', style: { color: 'var(--ui-text-tertiary)' }, children: `${PRODUCT[provider]}のアカウント` }),
       ...rows.map(row =>
         jsxs(
           'button',
@@ -572,12 +600,7 @@ function ProviderChip({ provider, name }) {
   }
 
   const tip = lines([
-    ...windows.map(win => {
-      const left = leftPercent(win)
-      const reset = win.resets_at ? `・リセット ${clockLabel(win.resets_at)}（${untilLabel(win.resets_at, now)}）` : ''
-
-      return `${win.label}: 残り${left}%（使用${100 - left}%）${reset}`
-    }),
+    windows.length ? windowTable(windows, now) : null,
     data?.email ? `アカウント: ${data.email}${data.plan ? `（${data.plan}）` : ''}` : null,
     data?.account_error ? `アカウント: ${data.account_error}` : null,
     data?.error ? `取得できない理由: ${data.error}` : null,
@@ -586,7 +609,6 @@ function ProviderChip({ provider, name }) {
   ])
 
   const chip = jsx(Tip, {
-    delayDuration: PROVIDER_TIP_DELAY_MS,
     label: open ? null : tip,
     style: TIP_STYLE,
     children: jsx(PopoverTrigger, {
