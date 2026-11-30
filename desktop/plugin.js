@@ -18,8 +18,8 @@
  * Percentages are what is LEFT (ccstatusline's invert); the tooltips spell out used %, reset clock,
  * full account and plan, and the whole session id. Click a provider chip to pick another account
  * from Orca's list (the switch goes through Orca's own switcher, so Orca, its terminals and
- * Hermes' next Claude turn all move to it); the one ↻ at the end of the strip refreshes everything now. Click the
- * session chip to copy the session id. The session chip follows the focused chat (primary
+ * Hermes' next Claude turn all move to it); the one ↻ at the end of the strip refreshes everything
+ * now. Click the session chip to copy the session id. The session chip follows the focused chat (primary
  * or tile), like the bar's own context meter. Model, effort and cwd are not repeated here: the
  * composer's model pill and the bar's workspace item already show them.
  *
