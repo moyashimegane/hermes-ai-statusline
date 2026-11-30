@@ -371,24 +371,17 @@ function useNow(ms) {
   return now
 }
 
-// Tooltip body: one row per entry. A row longer than the bubble wraps instead of running past its
-// edge (the app's bubble is capped at 24rem; TIP_STYLE widens it for these tips). A row given as
-// { text, sub: true } is a continuation of the row above, indented.
+// Tooltip body: one row per entry. TIP_STYLE lets the bubble grow to its longest row, so every row
+// stays on one line; only a row wider than the window wraps instead of running past its edge.
 function lines(rows) {
   return jsx('div', {
     style: { display: 'flex', flexDirection: 'column', gap: '2px', whiteSpace: 'normal', overflowWrap: 'anywhere' },
-    children: rows
-      .filter(Boolean)
-      .map((row, index) =>
-        row && typeof row === 'object' && 'sub' in row
-          ? jsx('div', { style: { paddingLeft: '1em', opacity: 0.8 }, children: row.text }, index)
-          : jsx('div', { children: row }, index)
-      )
+    children: rows.filter(Boolean).map((row, index) => jsx('div', { children: row }, index))
   })
 }
 
-// Wider bubble than the app's 24rem for the plan and session tips, still inside the window.
-const TIP_STYLE = { maxWidth: 'min(34rem, calc(100vw - 1.5rem))' }
+// The app caps a bubble at 24rem; these tips take the width of their longest row, up to the window.
+const TIP_STYLE = { maxWidth: 'calc(100vw - 1.5rem)', width: 'max-content' }
 
 // A provider chip is clicked to switch accounts, so its details wait for a lingering hover instead
 // of popping up on the way to the click (the app's default is 200 ms).
@@ -579,13 +572,11 @@ function ProviderChip({ provider, name }) {
   }
 
   const tip = lines([
-    ...windows.flatMap(win => {
+    ...windows.map(win => {
       const left = leftPercent(win)
-      const head = `${win.label}: 残り${left}%（使用${100 - left}%）`
+      const reset = win.resets_at ? `・リセット ${clockLabel(win.resets_at)}（${untilLabel(win.resets_at, now)}）` : ''
 
-      return win.resets_at
-        ? [head, { sub: true, text: `リセット ${clockLabel(win.resets_at)}（あと${untilLabel(win.resets_at, now)}）` }]
-        : [head]
+      return `${win.label}: 残り${left}%（使用${100 - left}%）${reset}`
     }),
     data?.email ? `アカウント: ${data.email}${data.plan ? `（${data.plan}）` : ''}` : null,
     data?.account_error ? `アカウント: ${data.account_error}` : null,
