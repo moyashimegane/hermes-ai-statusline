@@ -1,0 +1,4 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+reviews:
+  # 細かい点まで多く指摘させる（初期はchill）。
+  profile: assertive
