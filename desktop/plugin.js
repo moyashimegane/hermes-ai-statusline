@@ -2,13 +2,13 @@
  * ai-statusline — Claude Code / Codex plan windows and the focused session's facts, as chips in the
  * app's bottom status bar (left cluster, after the workspace item):
  *
- *   ↻
- *   Ctx 23% · ⎇ <branch> · <session id>
- *   Claude 5h 83% (3h12m) · 1w 79% (5d18h) · Fable 100% (5d18h) · <account>
- *   Codex 5h 71% (2h13m) · 1w 16% (4d22h) · <account>
+ *   ↻  Ctx 23%  ⎇ <branch>  <session id>  Claude 5h 83% (3h12m) · 1w 79% (5d18h) · <account>  Codex …
+ *
+ * Six items, each its own chip. Their order is the user's: drag a chip along the bar, or use the
+ * list in the settings (drag a row, or its ↑↓). Default: as above.
  *
  * Settings → Plugins → AI Statusline (saved with ctx.storage):
- * - The order of those four in the bar, left to right. Default: as above.
+ * - The order of the six items.
  * - Colors, one per item, from the theme palette or a custom color. Defaults: Claude orange, Codex
  *   blue, context green, branch purple, session id dim. A whole provider chip takes its color
  *   (labels, resets and account fainter); a plan percentage turns bold amber at 30% left and bold
@@ -17,11 +17,13 @@
  * - How the session id shows: all of it, the middle elided, the head only, or not at all, and how
  *   many characters the elided forms keep. Default: the first 14 characters.
  *
- * Percentages are what is LEFT (ccstatusline's invert); the tooltips spell out used %, reset clock,
+ * Claude and Codex percentages are what is LEFT (ccstatusline's invert), Ctx is the context
+ * used; the tooltips spell out used %, reset clock,
  * full account and plan, and the whole session id. Click a provider chip to pick another account
  * from Orca's list (the switch goes through Orca's own switcher, so Orca, its terminals and
- * Hermes' next Claude turn all move to it); the one ↻ refreshes everything now. Click the session chip to copy the session id. The session chip follows the focused chat (primary
- * or tile), like the bar's own context meter. Model, effort and cwd are not repeated here: the
+ * Hermes' next Claude turn all move to it); the one ↻ refreshes everything now. Click the session id to copy
+ * it. Ctx, branch and session id follow the focused chat (primary or tile), like the bar's own
+ * context meter. Model, effort and cwd are not repeated here: the
  * composer's model pill and the bar's workspace item already show them.
  *
  * It used to be a strip in composer.underside, which is chrome-free (no background), so the
@@ -40,6 +42,7 @@
 import {
   atom,
   Button,
+  Codicon,
   compactNumber,
   host,
   ListRow,
@@ -178,7 +181,9 @@ const SAMPLE_SESSION_ID = 'local-ffcaea7cdfe066da45e8c5edd570f576d9e53b550643395
 // register(), so a new order shows at once, without registering anything again.
 const BAR_PARTS = [
   { key: 'refresh', title: '↻（まとめて取り直す）' },
-  { key: 'session', title: 'Ctx・ブランチ・セッションID' },
+  { key: 'ctx', title: 'コンテキスト（Ctx）' },
+  { key: 'branch', title: 'ブランチ' },
+  { key: 'session', title: 'セッションID' },
   { key: 'claude', title: 'Claude' },
   { key: 'codex', title: 'Codex' }
 ]
@@ -192,9 +197,13 @@ const $prefs = atom({
   order: [...DEFAULT_ORDER]
 })
 
-// A saved order, cleaned: unknown or repeated keys dropped, missing ones added at the end.
+// A saved order, cleaned: unknown or repeated keys dropped, missing ones added at the end. An
+// order saved when Ctx, branch and session id were one chip ('session') gets them in its place.
 function cleanOrder(saved) {
-  const kept = Array.isArray(saved) ? saved.filter((key, index) => DEFAULT_ORDER.includes(key) && saved.indexOf(key) === index) : []
+  const list = Array.isArray(saved)
+    ? saved.flatMap(key => (key === 'session' && !saved.includes('ctx') && !saved.includes('branch') ? ['ctx', 'branch', 'session'] : [key]))
+    : []
+  const kept = list.filter((key, index) => DEFAULT_ORDER.includes(key) && list.indexOf(key) === index)
 
   return [...kept, ...DEFAULT_ORDER.filter(key => !kept.includes(key))]
 }
@@ -276,6 +285,213 @@ function resetOrder() {
   savePrefs({ ...$prefs.get(), order: [...DEFAULT_ORDER] })
 }
 
+// Put `key` just before or after `target`.
+function placeBarPart(key, target, side) {
+  const prefs = $prefs.get()
+
+  if (key === target) {
+    return
+  }
+
+  const order = prefs.order.filter(entry => entry !== key)
+  const at = order.indexOf(target)
+
+  if (at < 0) {
+    return
+  }
+
+  order.splice(side === 'after' ? at + 1 : at, 0, key)
+  savePrefs({ ...prefs, order })
+}
+
+// Dragging one of these items, in the bar (axis 'x') or the settings list (axis 'y'). Pointer
+// events, like the app's own session and pane drags (src/app/chat/session-drag.ts,
+// src/components/pane-shell/tree/renderer/drag-session.ts): in this app a native HTML drag starts
+// but the page then gets no dragover, drop or dragend, so nothing lands. A press that moves less
+// than DRAG_THRESHOLD px stays a click. Past it the source captures the pointer (other chips'
+// tooltips stay shut) and the click the browser sends on release is swallowed, so a drag never
+// opens an account list or copies the id. Esc drops the mark but keeps the press until release,
+// so that release is swallowed too. Losing the pointer or the window ends the drag unplaced.
+const DRAG_THRESHOLD = 4
+const $drag = atom(null)
+let cancelItemDrag = null
+
+function itemAt(x, y, axis) {
+  const el = document.elementFromPoint(x, y)?.closest?.('[data-ai-statusline-drag]')
+
+  return el && el.getAttribute('data-ai-statusline-axis') === axis ? el : null
+}
+
+// Where a pointer at `event` would put `key`: { key, axis, over, side }, or null off the items.
+function dropAt(event, key, axis) {
+  const target = itemAt(event.clientX, event.clientY, axis)
+  const over = target?.getAttribute('data-ai-statusline-drag')
+
+  if (!over || over === key) {
+    return null
+  }
+
+  const rect = target.getBoundingClientRect()
+  const before = axis === 'x' ? event.clientX < rect.left + rect.width / 2 : event.clientY < rect.top + rect.height / 2
+
+  return { axis, key, over, side: before ? 'before' : 'after' }
+}
+
+function startItemDrag(event, key, axis) {
+  if (event.button !== 0 || event.isPrimary === false || cancelItemDrag) {
+    return
+  }
+
+  const source = event.currentTarget
+  const { clientX: x, clientY: y, pointerId } = event
+  const listeners = new AbortController()
+  const capture = { capture: true, signal: listeners.signal }
+  const style = document.body.style
+  let restoreStyle = null
+  let started = false
+  let cancelled = false
+
+  const clearMark = () => {
+    restoreStyle?.()
+    restoreStyle = null
+    $drag.set(null)
+  }
+
+  const close = () => {
+    listeners.abort()
+    clearMark()
+    cancelItemDrag = null
+
+    if (source.hasPointerCapture?.(pointerId)) {
+      source.releasePointerCapture(pointerId)
+    }
+  }
+
+  cancelItemDrag = close
+
+  window.addEventListener(
+    'pointermove',
+    move => {
+      if (move.pointerId !== pointerId || cancelled) {
+        return
+      }
+
+      if (!source.isConnected || move.buttons === 0) {
+        close()
+
+        return
+      }
+
+      if (!started) {
+        if (Math.hypot(move.clientX - x, move.clientY - y) < DRAG_THRESHOLD) {
+          return
+        }
+
+        started = true
+
+        const { cursor, userSelect } = style
+
+        restoreStyle = () => Object.assign(style, { cursor, userSelect })
+        style.cursor = 'grabbing'
+        style.userSelect = 'none'
+        source.setPointerCapture?.(pointerId)
+      }
+
+      const next = dropAt(move, key, axis) || { axis, key, over: null, side: null }
+      const prev = $drag.get()
+
+      if (prev?.over !== next.over || prev?.side !== next.side) {
+        $drag.set(next)
+      }
+    },
+    capture
+  )
+
+  window.addEventListener(
+    'pointerup',
+    up => {
+      if (up.pointerId !== pointerId) {
+        return
+      }
+
+      const drop = started && !cancelled && source.isConnected ? dropAt(up, key, axis) : null
+
+      if (started) {
+        // The click the browser sends on this release belongs to the drag (keyboard clicks,
+        // detail 0, pass).
+        const swallow = click => {
+          if (click.detail === 0) {
+            return
+          }
+
+          click.preventDefault()
+          click.stopPropagation()
+        }
+
+        window.addEventListener('click', swallow, { capture: true })
+        setTimeout(() => window.removeEventListener('click', swallow, { capture: true }), 0)
+      }
+
+      close()
+
+      if (drop) {
+        placeBarPart(key, drop.over, drop.side)
+      }
+    },
+    capture
+  )
+
+  const onLost = lost => {
+    if (lost.pointerId === pointerId) {
+      close()
+    }
+  }
+
+  window.addEventListener('pointercancel', onLost, capture)
+  window.addEventListener('lostpointercapture', onLost, capture)
+  window.addEventListener('blur', close, { signal: listeners.signal })
+  window.addEventListener(
+    'keydown',
+    key => {
+      if (!started || key.key !== 'Escape') {
+        return
+      }
+
+      key.preventDefault()
+      key.stopPropagation()
+      cancelled = true
+      clearMark()
+    },
+    capture
+  )
+}
+
+function dragHandlers(key, axis) {
+  return {
+    'data-ai-statusline-axis': axis,
+    'data-ai-statusline-drag': key,
+    onPointerDown: event => startItemDrag(event, key, axis)
+  }
+}
+
+// A 2px accent line on the side the dragged item would land.
+function dropMark(drag, key, axis) {
+  if (!drag || drag.axis !== axis || drag.over !== key || drag.key === key) {
+    return undefined
+  }
+
+  const width = drag.side === 'before' ? '2px' : '-2px'
+
+  return { boxShadow: axis === 'x' ? `inset ${width} 0 0 var(--ui-accent)` : `inset 0 ${width} 0 0 var(--ui-accent)` }
+}
+
+// Drag props for a chip in the bar.
+function useBarDrag(key) {
+  const drag = useValue($drag)
+
+  return { ...dragHandlers(key, 'x'), style: dropMark(drag, key, 'x') }
+}
+
 function resetColors() {
   savePrefs({ ...$prefs.get(), colors: { ...DEFAULT_COLORS }, custom: { ...DEFAULT_CUSTOM } })
 }
@@ -329,7 +545,6 @@ const CHIP =
 // The same warning colors the bar's own plan-usage item uses.
 const WARN = 'text-amber-600 dark:text-amber-400'
 const DANGER = 'text-red-600 dark:text-red-400'
-const DIM = { color: 'var(--ui-text-quaternary)' }
 const MONO = { fontFamily: 'var(--font-mono, ui-monospace, monospace)' }
 
 // Inside a colored segment the secondary parts are only fainter, and a warning value is bold so
@@ -338,7 +553,6 @@ const SOFT = { opacity: 0.7 }
 const FAINT = { opacity: 0.45 }
 const STRONG = { fontWeight: 600 }
 const PROVIDER_DOT = jsx('span', { style: FAINT, children: ' · ' })
-const DOT = jsx('span', { style: DIM, children: ' · ' })
 
 function untilLabel(iso, now) {
   const ms = Date.parse(iso) - now
@@ -581,6 +795,7 @@ function useUsage() {
 }
 
 function ProviderChip({ provider, name }) {
+  const bar = useBarDrag(provider)
   const [open, setOpen] = useState(false)
   const now = useNow(30_000)
   const usage = useUsage()
@@ -595,7 +810,7 @@ function ProviderChip({ provider, name }) {
             'config.yaml の plugins.enabled と Gateway を確認',
             String(usage.error?.message || usage.error || '')
           ]),
-          children: jsx('button', { className: CHIP, onClick: refreshUsage, type: 'button', children: 'ai-statusline ?' })
+          children: jsx('button', { ...bar, className: CHIP, onClick: refreshUsage, type: 'button', children: 'ai-statusline ?' })
         })
       : null
   }
@@ -644,7 +859,7 @@ function ProviderChip({ provider, name }) {
     data?.account_error ? `アカウント: ${data.account_error}` : null,
     data?.error ? `取得できない理由: ${data.error}` : null,
     data?.fetched_at ? `取得: ${clockLabel(data.fetched_at)}` : null,
-    'クリックでアカウントを切り替え'
+    'クリックでアカウントを切り替え・ドラッグで並べ替え'
   ])
 
   const chip = jsx(Tip, {
@@ -653,6 +868,7 @@ function ProviderChip({ provider, name }) {
     children: jsx(PopoverTrigger, {
       asChild: true,
       children: jsx('button', {
+        ...bar,
         className: CHIP,
         type: 'button',
         // The color sits on this inner span: the chip's own class sets the bar's gray, and two
@@ -682,7 +898,7 @@ function ProviderChip({ provider, name }) {
 }
 
 // One ↻ for the whole strip: Claude and Codex usage and logins (forced past the backend's
-// cache), the account lists, and the session chip's branch and context, all at once.
+// cache), the account lists, and the branch and context chips, all at once.
 function refreshAll() {
   refreshUsage()
   void queryClient.invalidateQueries({
@@ -693,9 +909,12 @@ function refreshAll() {
 const REFRESH_LABEL = 'Claude・Codex・コンテキスト・ブランチを今すぐ取り直す'
 
 function RefreshButton() {
+  const bar = useBarDrag('refresh')
+
   return jsx(Tip, {
-    label: REFRESH_LABEL,
+    label: lines([REFRESH_LABEL, 'ドラッグで並べ替え']),
     children: jsx('button', {
+      ...bar,
       'aria-label': REFRESH_LABEL,
       className: CHIP,
       onClick: refreshAll,
@@ -714,16 +933,28 @@ function BarSlot({ index }) {
     return jsx(RefreshButton, {})
   }
 
+  if (key === 'ctx') {
+    return jsx(CtxChip, {})
+  }
+
+  if (key === 'branch') {
+    return jsx(BranchChip, {})
+  }
+
   if (key === 'session') {
-    return jsx(SessionChip, {})
+    return jsx(SessionIdChip, {})
   }
 
   if (key === 'claude') {
-    return jsx(ProviderChip, { name: 'Claude', provider: 'claude' })
+    // Keyed: when a drag swaps Claude and Codex in this slot, an open account list closes
+    // instead of moving to the other provider.
+    return jsx(ProviderChip, { name: 'Claude', provider: 'claude' }, 'claude')
   }
 
   if (key === 'codex') {
-    return jsx(ProviderChip, { name: 'Codex', provider: 'codex' })
+    // Keyed: when a drag swaps Claude and Codex in this slot, an open account list closes
+    // instead of moving to the other provider.
+    return jsx(ProviderChip, { name: 'Codex', provider: 'codex' }, 'codex')
   }
 
   return null
@@ -748,9 +979,12 @@ function contextReading(usage) {
   return { percent: Math.round(percent), used, max }
 }
 
-function SessionChip() {
+// The focused chat's context, place, branch and id. The three chips below each call this; their
+// queries share keys, so they are fetched once.
+// `context` and `branch` turn on the two lookups only the chip that shows them needs (the git one
+// polls), so the Ctx, branch and id chips do not each run them.
+function useFocusedSession({ branch: wantBranch = false, context: wantContext = false } = {}) {
   const infos = useValue($infos)
-  const prefs = useValue($prefs)
   const primaryRuntimeId = useValue(host.state.activeSessionId)
   const focusedRuntimeId = useValue(host.state.focusedSessionId)
   const focusedStoredId = useValue(host.state.focusedStoredSessionId)
@@ -788,7 +1022,7 @@ function SessionChip() {
   // The source Hermes's own context meter reads for a session that has not reported usage yet
   // (read-only estimate: no provider call).
   const breakdown = useQuery({
-    enabled: Boolean(sessionKey) && !liveUsage && !eventUsage,
+    enabled: wantContext && Boolean(sessionKey) && !liveUsage && !eventUsage,
     queryFn: () => host.request('session.context_breakdown', { session_id: sessionKey }),
     queryKey: [ID, 'context', sessionKey],
     retry: false,
@@ -807,7 +1041,7 @@ function SessionChip() {
   const cwd = eventInfo?.cwd || row.cwd || (isPrimary ? primaryCwd || '' : '')
 
   const git = useQuery({
-    enabled: Boolean(cwd) && Boolean(rest),
+    enabled: wantBranch && Boolean(cwd) && Boolean(rest),
     queryFn: () => rest(`/git?cwd=${encodeURIComponent(cwd)}`),
     queryKey: [ID, 'git', cwd],
     refetchInterval: 15_000,
@@ -818,42 +1052,31 @@ function SessionChip() {
   const branch = git.data?.branch || eventInfo?.branch || ''
   const sessionId = eventInfo?.stored_session_id || focusedStoredId || row.stored_session_id || sessionKey || ''
 
+  return { branch, ctx, cwd, sessionId }
+}
+
+// A truncating span in `tone` (one element: the chip's class sets the bar's gray, and two Tailwind
+// text colors on one element would race on stylesheet order).
+function toneSpan(tone) {
+  return { className: ['truncate', tone.className].filter(Boolean).join(' '), style: tone.style }
+}
+
+function CtxChip() {
+  const bar = useBarDrag('ctx')
+  const prefs = useValue($prefs)
+  const { ctx, sessionId } = useFocusedSession({ context: true })
+
   if (!sessionId) {
     return null
   }
 
-  // The whole context segment ("Ctx" and its value) takes one color: the chosen one, amber from
-  // 70%, red from 90%. Like the provider chips, the label is fainter and a warning value is bold.
+  // The whole segment ("Ctx" and its value) takes one color: the chosen one, amber from 70%, red
+  // from 90%. Like the provider chips, the label is fainter and a warning value is bold.
   const percent = ctx && ctx.percent !== null ? ctx.percent : null
   const warning = percent !== null && percent >= 90 ? DANGER : percent !== null && percent >= 70 ? WARN : null
   const ctxTone = warning ? { className: warning } : paint(toneOf(prefs, 'ctx'))
   const ctxValue = ctx ? (percent !== null ? `${percent}%` : `${compactNumber(ctx.used)} tok`) : '—'
-
-  const parts = [
-    jsxs(
-      'span',
-      {
-        ...ctxTone,
-        children: [
-          jsx('span', { style: SOFT, children: 'Ctx ' }),
-          jsx('span', { style: warning ? STRONG : undefined, children: ctxValue })
-        ]
-      },
-      'ctx'
-    )
-  ]
-
-  if (branch) {
-    parts.push(jsx('span', { children: DOT }, 'dot-branch'))
-    parts.push(jsx('span', { ...paint(toneOf(prefs, 'branch')), children: `⎇ ${branch}` }, 'branch'))
-  }
-
-  const shownId = formatSessionId(sessionId, prefs.sessionId)
-
-  if (shownId) {
-    parts.push(jsx('span', { children: DOT }, 'dot-sid'))
-    parts.push(jsx('span', { ...paint(toneOf(prefs, 'session')), children: shownId }, 'sid'))
-  }
+  const idHidden = prefs.sessionId.mode === 'hidden'
 
   const tip = lines([
     ctx
@@ -861,25 +1084,76 @@ function SessionChip() {
         ? `コンテキスト: ${ctx.percent}%（${compactNumber(ctx.used)}/${compactNumber(ctx.max)}）`
         : `コンテキスト: 直近の呼び出しのプロンプト ${compactNumber(ctx.used)} tokens（上限は次のターンで出ます）`
       : 'コンテキスト: まだ数字がありません',
-    branch ? `ブランチ: ${branch}` : null,
-    cwd ? `場所: ${homeRelative(cwd)}` : null,
-    'セッションID:',
-    wrapping(sessionId),
-    'クリックでセッションIDをコピー'
+    // With the id chip turned off, Ctx keeps the id's tooltip and copy (as the one combined chip did).
+    ...(idHidden ? ['セッションID:', wrapping(sessionId), 'クリックでセッションIDをコピー・ドラッグで並べ替え'] : ['ドラッグで並べ替え'])
   ])
 
   return jsx(Tip, {
     label: tip,
     style: TIP_STYLE,
     children: jsx('button', {
+      ...bar,
       className: CHIP,
-      onClick: () => {
-        void writeClipboardText(sessionId).then(() =>
-          host.notify({ kind: 'success', message: `コピーしました: ${sessionId}` })
-        )
-      },
+      onClick: idHidden ? () => copySessionId(sessionId) : undefined,
       type: 'button',
-      children: jsx('span', { className: 'truncate', children: parts })
+      children: jsx('span', {
+        className: 'truncate',
+        children: jsxs('span', {
+          ...ctxTone,
+          children: [
+            jsx('span', { style: SOFT, children: 'Ctx ' }),
+            jsx('span', { style: warning ? STRONG : undefined, children: ctxValue })
+          ]
+        })
+      })
+    })
+  })
+}
+
+function BranchChip() {
+  const bar = useBarDrag('branch')
+  const prefs = useValue($prefs)
+  const { branch, cwd, sessionId } = useFocusedSession({ branch: true })
+
+  if (!sessionId || !branch) {
+    return null
+  }
+
+  return jsx(Tip, {
+    label: lines([`ブランチ: ${branch}`, cwd ? `場所: ${homeRelative(cwd)}` : null, 'ドラッグで並べ替え']),
+    style: TIP_STYLE,
+    children: jsx('button', {
+      ...bar,
+      className: CHIP,
+      type: 'button',
+      children: jsx('span', { ...toneSpan(toneOf(prefs, 'branch')), children: `⎇ ${branch}` })
+    })
+  })
+}
+
+function copySessionId(sessionId) {
+  void writeClipboardText(sessionId).then(() => host.notify({ kind: 'success', message: `コピーしました: ${sessionId}` }))
+}
+
+function SessionIdChip() {
+  const bar = useBarDrag('session')
+  const prefs = useValue($prefs)
+  const { cwd, sessionId } = useFocusedSession()
+  const shownId = sessionId ? formatSessionId(sessionId, prefs.sessionId) : null
+
+  if (!shownId) {
+    return null
+  }
+
+  return jsx(Tip, {
+    label: lines([cwd ? `場所: ${homeRelative(cwd)}` : null, 'セッションID:', wrapping(sessionId), 'クリックでセッションIDをコピー・ドラッグで並べ替え']),
+    style: TIP_STYLE,
+    children: jsx('button', {
+      ...bar,
+      className: CHIP,
+      onClick: () => copySessionId(sessionId),
+      type: 'button',
+      children: jsx('span', { ...toneSpan(toneOf(prefs, 'session')), children: shownId })
     })
   })
 }
@@ -968,7 +1242,7 @@ function SessionIdRows() {
         }),
         description: shown
           ? jsx('span', { ...paint(toneOf(prefs, 'session'), { ...MONO, overflowWrap: 'anywhere' }), children: shown })
-          : '一番下のバーにセッションIDを出しません。マウスを乗せたときの説明とクリックでのコピーは今までどおりです。',
+          : '一番下のバーにセッションIDの項目を出しません。Ctxにマウスを乗せるとIDが全部出て、クリックでコピーできます。',
         title: 'セッションIDの出し方'
       }),
       mode === 'middle' || mode === 'head'
@@ -992,13 +1266,14 @@ function SessionIdRows() {
 
 function OrderRows() {
   const prefs = useValue($prefs)
+  const drag = useValue($drag)
   const last = prefs.order.length - 1
 
   return jsxs('div', {
     children: [
       jsx(ListRow, {
         description:
-          '一番下のバーに出す順番です。上から順に、バーの左から並びます。↑↓で入れ替えるとすぐバーに反映され、再起動しても残ります。アプリの項目（ワークスペースなど）より前には出せません。',
+          '一番下のバーに出す順番です。上から順に、バーの左から並びます。行をドラッグするか↑↓で入れ替えます。バーの上で項目をドラッグしても入れ替えられます。すぐバーに反映され、再起動しても残ります。アプリの項目（ワークスペースなど）より前には出せません。',
         title: '並び順',
         wide: true
       }),
@@ -1006,37 +1281,55 @@ function OrderRows() {
         const title = BAR_PARTS.find(part => part.key === key)?.title || key
 
         return jsx(
-          ListRow,
+          'div',
           {
-            action: jsxs('div', {
-              style: { alignItems: 'center', display: 'flex', gap: '4px' },
-              children: [
-                jsx(Button, {
-                  'aria-label': `${title}を左へ`,
-                  disabled: index === 0,
-                  onClick: () => moveBarPart(index, -1),
-                  size: 'icon-sm',
-                  variant: 'outline',
-                  children: '↑'
-                }),
-                jsx(Button, {
-                  'aria-label': `${title}を右へ`,
-                  disabled: index === last,
-                  onClick: () => moveBarPart(index, 1),
-                  size: 'icon-sm',
-                  variant: 'outline',
-                  children: '↓'
-                })
-              ]
-            }),
-            title: `${index + 1}. ${title}`
+            ...dragHandlers(key, 'y'),
+            // ↑↓ stay buttons: a press on them never turns into a drag.
+            onPointerDown: event => {
+              if (!event.target.closest?.('button')) {
+                startItemDrag(event, key, 'y')
+              }
+            },
+            className: 'cursor-grab active:cursor-grabbing',
+            style: dropMark(drag, key, 'y'),
+            children: jsx(ListRow, {
+              action: jsxs('div', {
+                style: { alignItems: 'center', display: 'flex', gap: '4px' },
+                children: [
+                  jsx(Button, {
+                    'aria-label': `${title}を左へ`,
+                    disabled: index === 0,
+                    onClick: () => moveBarPart(index, -1),
+                    size: 'icon-sm',
+                    variant: 'outline',
+                    children: '↑'
+                  }),
+                  jsx(Button, {
+                    'aria-label': `${title}を右へ`,
+                    disabled: index === last,
+                    onClick: () => moveBarPart(index, 1),
+                    size: 'icon-sm',
+                    variant: 'outline',
+                    children: '↓'
+                  })
+                ]
+              }),
+              // The app's own drag handle (gripper, as on its pane edit bar), so the row reads as draggable.
+              title: jsxs('span', {
+                style: { alignItems: 'center', display: 'inline-flex', gap: '6px' },
+                children: [
+                  jsx(Codicon, { name: 'gripper', size: '0.8125rem', style: { color: 'var(--ui-text-tertiary)' } }),
+                  `${index + 1}. ${title}`
+                ]
+              })
+            })
           },
           key
         )
       }),
       jsx(ListRow, {
         action: jsx(Button, { onClick: resetOrder, size: 'sm', variant: 'outline', children: '初期の並びに戻す' }),
-        description: '左から↻・Ctx・Claude・Codexに戻します。',
+        description: '左から↻・Ctx・ブランチ・セッションID・Claude・Codexに戻します。',
         title: '初期の並び'
       })
     ]
@@ -1072,9 +1365,11 @@ export default {
     storage = ctx.storage
     loadPrefs()
     ctx.onDispose(() => {
+      cancelItemDrag?.()
       rest = null
       storage = null
     })
+
 
     ctx.onEvent('session.info', event => mergeInfo(event?.session_id, pickInfo(event?.payload)))
     ctx.onEvent('session.usage', event => mergeUsage(event?.session_id, event?.payload?.usage))
