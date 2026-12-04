@@ -58,7 +58,6 @@ import {
   SelectTrigger,
   SelectValue,
   STATUSBAR_AREAS,
-  Tip,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
@@ -677,8 +676,9 @@ function windowTable(windows, now) {
 // The app caps a bubble at 24rem; these tips take the width of their longest row, up to the window.
 const TIP_STYLE = { maxWidth: 'calc(100vw - 1.5rem)', width: 'max-content' }
 
-// A Tip whose bubble stays open while the pointer is on it, so its text (reset clocks, errors) can
-// be selected and copied with ⌘C. The app's Tip turns that off for every tip (tooltip.tsx: tips are
+// A Tip whose bubble stays open while the pointer is on it, so its text (reset clocks, errors,
+// branch, folder, session id) can be selected and copied with ⌘C. Every bar item uses it, so all
+// the bar's bubbles behave alike. The app's Tip turns that off for every tip (tooltip.tsx: tips are
 // labels, and a hoverable one can stay open over -webkit-app-region: drag chrome; the status bar is
 // no-drag). The bubble's class and its positioning wrapper set pointer-events: none and the class
 // user-select: none; the inline style turns both back on for this bubble only. Same 200 ms open
@@ -994,7 +994,7 @@ const REFRESH_LABEL = 'Claude・Codex・コンテキスト・ブランチを今�
 function RefreshButton() {
   const bar = useBarDrag('refresh')
 
-  return jsx(Tip, {
+  return jsx(CopyableTip, {
     label: lines([REFRESH_LABEL, 'ドラッグで並べ替え']),
     children: jsx('button', {
       ...bar,
@@ -1171,7 +1171,7 @@ function CtxChip() {
     ...(idHidden ? ['セッションID:', wrapping(sessionId), 'クリックでセッションIDをコピー・ドラッグで並べ替え'] : ['ドラッグで並べ替え'])
   ])
 
-  return jsx(Tip, {
+  return jsx(CopyableTip, {
     label: tip,
     style: TIP_STYLE,
     children: jsx('button', {
@@ -1202,7 +1202,7 @@ function BranchChip() {
     return null
   }
 
-  return jsx(Tip, {
+  return jsx(CopyableTip, {
     label: lines([`ブランチ: ${branch}`, cwd ? `場所: ${homeRelative(cwd)}` : null, 'ドラッグで並べ替え']),
     style: TIP_STYLE,
     children: jsx('button', {
@@ -1228,7 +1228,7 @@ function SessionIdChip() {
     return null
   }
 
-  return jsx(Tip, {
+  return jsx(CopyableTip, {
     label: lines([cwd ? `場所: ${homeRelative(cwd)}` : null, 'セッションID:', wrapping(sessionId), 'クリックでセッションIDをコピー・ドラッグで並べ替え']),
     style: TIP_STYLE,
     children: jsx('button', {
