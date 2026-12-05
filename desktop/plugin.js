@@ -19,7 +19,8 @@
  *
  * Claude and Codex percentages are what is LEFT (ccstatusline's invert), Ctx is the context
  * used; the tooltips spell out used %, reset clock,
- * full account and plan, and the whole session id. Click a provider chip to pick another account
+ * full account and plan, and the whole session id. The Claude and Codex tooltips stay open while
+ * the pointer is on them, so their text can be selected and copied with ⌘C. Click a provider chip to pick another account
  * from Orca's list (the switch goes through Orca's own switcher, so Orca, its terminals and
  * Hermes' next Claude turn all move to it); the one ↻ refreshes everything now. Click the session id to copy
  * it. Ctx, branch and session id follow the focused chat (primary or tile), like the bar's own
@@ -57,7 +58,9 @@ import {
   SelectTrigger,
   SelectValue,
   STATUSBAR_AREAS,
-  Tip,
+  Tooltip,
+  TooltipContent,
+  TooltipTrigger,
   useQuery,
   useValue,
   writeClipboardText
@@ -634,37 +637,117 @@ function lines(rows) {
 }
 
 // The plan windows as a table, so the percentages, reset clocks and remaining times line up in
-// columns (tabular digits; numbers right-aligned).
+// columns (tabular digits; numbers right-aligned). A <table>, not a CSS grid: copied, a grid gives
+// every cell its own line, a table one line per window (cells tab-separated; see copyAsLines).
 function windowTable(windows, now) {
-  const right = { textAlign: 'right' }
+  const cell = (row, col, text, right) =>
+    jsx(
+      'td',
+      { style: { padding: `${row ? 2 : 0}px 0 0 ${col ? 0.4 : 0}em`, textAlign: right ? 'right' : 'left' }, children: text },
+      col
+    )
 
-  return jsx('div', {
-    style: {
-      columnGap: '0.4em',
-      display: 'grid',
-      fontVariantNumeric: 'tabular-nums',
-      gridTemplateColumns: 'repeat(6, max-content)',
-      rowGap: '2px',
-      whiteSpace: 'nowrap'
-    },
-    children: windows.flatMap(win => {
-      const left = leftPercent(win)
-      const reset = Boolean(win.resets_at)
+  return jsx('table', {
+    style: { borderCollapse: 'collapse', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' },
+    children: jsx('tbody', {
+      children: windows.map((win, row) => {
+        const left = leftPercent(win)
+        const reset = Boolean(win.resets_at)
 
-      return [
-        jsx('span', { children: `${win.label}:` }, `${win.key}-label`),
-        jsx('span', { style: right, children: `残り${left}%` }, `${win.key}-left`),
-        jsx('span', { style: right, children: `（使用${100 - left}%）` }, `${win.key}-used`),
-        jsx('span', { children: reset ? 'リセット' : '' }, `${win.key}-reset`),
-        jsx('span', { style: right, children: reset ? clockLabel(win.resets_at) : '' }, `${win.key}-clock`),
-        jsx('span', { style: right, children: reset ? `（${untilLabel(win.resets_at, now)}）` : '' }, `${win.key}-until`)
-      ]
+        return jsxs(
+          'tr',
+          {
+            children: [
+              cell(row, 0, `${win.label}:`),
+              cell(row, 1, `残り${left}%`, true),
+              cell(row, 2, `（使用${100 - left}%）`, true),
+              cell(row, 3, reset ? 'リセット' : ''),
+              cell(row, 4, reset ? clockLabel(win.resets_at) : '', true),
+              cell(row, 5, reset ? `（${untilLabel(win.resets_at, now)}）` : '', true)
+            ]
+          },
+          win.key
+        )
+      })
     })
   })
 }
 
 // The app caps a bubble at 24rem; these tips take the width of their longest row, up to the window.
 const TIP_STYLE = { maxWidth: 'calc(100vw - 1.5rem)', width: 'max-content' }
+
+// A Tip whose bubble stays open while the pointer is on it, so its text (reset clocks, errors,
+// branch, folder, session id) can be selected and copied with ⌘C. Every bar item uses it, so all
+// the bar's bubbles behave alike. The app's Tip turns that off for every tip (tooltip.tsx: tips are
+// labels, and a hoverable one can stay open over -webkit-app-region: drag chrome; the status bar is
+// no-drag). The bubble's class and its positioning wrapper set pointer-events: none and the class
+// user-select: none; the inline style turns both back on for this bubble only. Same 200 ms open
+// delay as Tip. Escape, a click elsewhere or leaving the bubble closes it. ⌘A selects the bubble's
+// text only (selectAllInTip).
+const TIP_DELAY_MS = 200
+const SELECTABLE = { pointerEvents: 'auto', userSelect: 'text', WebkitUserSelect: 'text' }
+
+// Copied text from a bubble: Chromium separates a table's cells with tabs; each becomes one space,
+// so a window reads 'Current session: 残り95% （使用5%） リセット 12/4(金) 04:30 （4h46m）'. Runs
+// after the app's capture-phase copy guard (selection-copy-colors.ts), which owns the payload for
+// this light-on-dark bubble, and replaces only its plain text.
+function copyAsLines(event) {
+  const text = window.getSelection()?.toString() || ''
+
+  if (!text.includes('\t') || !event.clipboardData) {
+    return
+  }
+
+  event.preventDefault()
+  event.clipboardData.setData('text/plain', text.replace(/\t+/g, ' ').replace(/ +$/gm, ''))
+}
+
+// ⌘A with the selection in a copyable bubble, or the pointer on one, selects that bubble's text
+// instead of the whole window. The Edit menu's Select All runs Blink's SelectAll, which first
+// fires a cancelable selectstart at <body>; that is turned into selecting the bubble's label.
+function selectAllInTip(event) {
+  if (event.target !== document.body) {
+    return
+  }
+
+  const anchor = window.getSelection()?.anchorNode
+  const element = anchor?.nodeType === Node.ELEMENT_NODE ? anchor : anchor?.parentElement
+  const tip = element?.closest?.('[data-ai-statusline-tip]') || document.querySelector('[data-ai-statusline-tip]:hover')
+
+  if (!tip) {
+    return
+  }
+
+  event.preventDefault()
+
+  const range = document.createRange()
+  const selection = window.getSelection()
+
+  range.selectNodeContents(tip.querySelector('[data-slot="tooltip-label"]') || tip)
+  selection.removeAllRanges()
+  selection.addRange(range)
+}
+
+function CopyableTip({ children, label, style, ...props }) {
+  if (!label) {
+    return children
+  }
+
+  return jsxs(Tooltip, {
+    delayDuration: TIP_DELAY_MS,
+    disableHoverableContent: false,
+    children: [
+      jsx(TooltipTrigger, { asChild: true, children }),
+      jsx(TooltipContent, {
+        ...props,
+        'data-ai-statusline-tip': '',
+        onCopy: copyAsLines,
+        style: { ...style, ...SELECTABLE },
+        children: label
+      })
+    ]
+  })
+}
 
 function wrapping(text) {
   return jsx('div', { style: { ...MONO, overflowWrap: 'anywhere', whiteSpace: 'normal' }, children: text })
@@ -804,7 +887,7 @@ function ProviderChip({ provider, name }) {
   if (usage.isError && !usage.data) {
     // One chip says the backend is unreachable; the other provider's chip stays out of the way.
     return provider === 'claude'
-      ? jsx(Tip, {
+      ? jsx(CopyableTip, {
           label: lines([
             'ai-statusline: バックエンドに届きません',
             'config.yaml の plugins.enabled と Gateway を確認',
@@ -862,7 +945,7 @@ function ProviderChip({ provider, name }) {
     'クリックでアカウントを切り替え・ドラッグで並べ替え'
   ])
 
-  const chip = jsx(Tip, {
+  const chip = jsx(CopyableTip, {
     label: open ? null : tip,
     style: TIP_STYLE,
     children: jsx(PopoverTrigger, {
@@ -911,7 +994,7 @@ const REFRESH_LABEL = 'Claude・Codex・コンテキスト・ブランチを今�
 function RefreshButton() {
   const bar = useBarDrag('refresh')
 
-  return jsx(Tip, {
+  return jsx(CopyableTip, {
     label: lines([REFRESH_LABEL, 'ドラッグで並べ替え']),
     children: jsx('button', {
       ...bar,
@@ -1088,7 +1171,7 @@ function CtxChip() {
     ...(idHidden ? ['セッションID:', wrapping(sessionId), 'クリックでセッションIDをコピー・ドラッグで並べ替え'] : ['ドラッグで並べ替え'])
   ])
 
-  return jsx(Tip, {
+  return jsx(CopyableTip, {
     label: tip,
     style: TIP_STYLE,
     children: jsx('button', {
@@ -1119,7 +1202,7 @@ function BranchChip() {
     return null
   }
 
-  return jsx(Tip, {
+  return jsx(CopyableTip, {
     label: lines([`ブランチ: ${branch}`, cwd ? `場所: ${homeRelative(cwd)}` : null, 'ドラッグで並べ替え']),
     style: TIP_STYLE,
     children: jsx('button', {
@@ -1145,7 +1228,7 @@ function SessionIdChip() {
     return null
   }
 
-  return jsx(Tip, {
+  return jsx(CopyableTip, {
     label: lines([cwd ? `場所: ${homeRelative(cwd)}` : null, 'セッションID:', wrapping(sessionId), 'クリックでセッションIDをコピー・ドラッグで並べ替え']),
     style: TIP_STYLE,
     children: jsx('button', {
@@ -1364,8 +1447,10 @@ export default {
     rest = (path, opts) => ctx.rest(path, opts)
     storage = ctx.storage
     loadPrefs()
+    document.addEventListener('selectstart', selectAllInTip, true)
     ctx.onDispose(() => {
       cancelItemDrag?.()
+      document.removeEventListener('selectstart', selectAllInTip, true)
       rest = null
       storage = null
     })
